@@ -1,20 +1,12 @@
-use crate::route::{DiscoveryError, RouteNode, group_name};
+use crate::route::{DiscoveryError, RouteNode, module_ident};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     error::Error,
     fmt, fs,
     path::{Path, PathBuf},
 };
 
 const INDEX: &str = "__gpui_pages_index";
-const GROUP_PREFIX: &str = "__gpui_pages_group_";
-
-fn module_ident(segment: &str) -> String {
-    match group_name(segment) {
-        Some(group) => format!("{GROUP_PREFIX}{group}"),
-        None => segment.to_owned(),
-    }
-}
 
 #[derive(Debug)]
 pub enum GenerateError {
@@ -24,6 +16,11 @@ pub enum GenerateError {
     IndexCollision(PathBuf),
     MissingModule(PathBuf),
     InvalidComponent { path: PathBuf, reason: String },
+    VariantCollision {
+        first: String,
+        second: String,
+        variant: String,
+    },
 }
 
 impl fmt::Display for GenerateError {
@@ -38,6 +35,14 @@ impl fmt::Display for GenerateError {
                 f,
                 "{} conflicts with the reserved module name {INDEX}",
                 path.display()
+            ),
+            Self::VariantCollision {
+                first,
+                second,
+                variant,
+            } => write!(
+                f,
+                "routes {first} and {second} produce colliding AppRoute variant {variant}"
             ),
         }
     }
@@ -89,9 +94,13 @@ fn generate_parts(
         &mut modules,
         &mut declarations,
     )?;
+    for dir in root.directories() {
+        track_source(dir);
+    }
     for source in modules.keys() {
         track_source(source);
     }
+
     let mut output = String::from(
         "pub struct GeneratedRoute {\n    pub path: &'static str,\n    pub page: &'static str,\n    pub layouts: &'static [&'static str],\n}\n\npub const ROUTES: &[GeneratedRoute] = &[\n",
     );
@@ -109,12 +118,36 @@ fn generate_parts(
         }
         output.push_str("] },\n");
     }
-    output.push_str("];\n\npub const PAGE_ROUTES: &[::gpui_pages::Route] = &[\n");
+
+    output.push_str("];\n\nconst ROUTE_LIST: &[::gpui_pages::Route] = &[\n");
     for entry in &routes {
         let page = rust_module(module_for(&modules, &entry.page.source)?);
-        let page_type = component_for(&modules, &entry.page.source)?;
+        let page_entry = module_entry(&modules, &entry.page.source)?;
+        let page_type = &page_entry.component;
+        let trait_name = page_entry.trait_name;
+        let mount_expr = if trait_name == "AsyncPage" {
+            format!("::gpui_pages::PageMount::Async(::gpui_pages::load_async_page::<{page}::{page_type}>)")
+        } else {
+            format!("::gpui_pages::PageMount::Sync(::gpui_pages::mount_page::<{page}::{page_type}>)")
+        };
+        let loading_expr = match entry.loading {
+            Some(loading) => {
+                let loading_mod = rust_module(module_for(&modules, &loading.source)?);
+                let loading_type = component_for(&modules, &loading.source)?;
+                format!("Some(::gpui_pages::mount_simple_page::<{loading_mod}::{loading_type}>)")
+            }
+            None => String::from("None"),
+        };
+        let error_expr = match entry.error {
+            Some(error) => {
+                let error_mod = rust_module(module_for(&modules, &error.source)?);
+                let error_type = component_for(&modules, &error.source)?;
+                format!("Some(::gpui_pages::mount_error_page::<{error_mod}::{error_type}>)")
+            }
+            None => String::from("None"),
+        };
         output.push_str(&format!(
-            "    ::gpui_pages::Route {{ path: {:?}, mount: ::gpui_pages::mount_page::<{page}::{page_type}>, options: <{page}::{page_type} as ::gpui_pages::Page>::options, layouts: &[",
+            "    ::gpui_pages::Route {{ path: {:?}, mount: {mount_expr}, options: <{page}::{page_type} as ::gpui_pages::{trait_name}>::options, loading: {loading_expr}, error: {error_expr}, layouts: &[",
             entry.page.path
         ));
         for layout in &entry.layouts {
@@ -131,7 +164,35 @@ fn generate_parts(
         }
         output.push_str("] },\n");
     }
-    output.push_str("];\n");
+
+    let not_found_routes = root.not_found_table();
+    output.push_str("];\n\nconst NOT_FOUND_ROUTES: &[::gpui_pages::NotFoundRoute] = &[\n");
+    for entry in &not_found_routes {
+        let nf_mod = rust_module(module_for(&modules, &entry.page.source)?);
+        let nf_type = component_for(&modules, &entry.page.source)?;
+        output.push_str(&format!(
+            "    ::gpui_pages::NotFoundRoute {{ prefix: {:?}, mount: ::gpui_pages::mount_page::<{nf_mod}::{nf_type}>, options: <{nf_mod}::{nf_type} as ::gpui_pages::Page>::options, layouts: &[",
+            entry.prefix
+        ));
+        for layout in &entry.layouts {
+            let id = module_for(&modules, &layout.source)?;
+            let is_root = root
+                .layout
+                .as_ref()
+                .is_some_and(|root| root.source == layout.source);
+            let module = rust_module(id);
+            let layout_type = component_for(&modules, &layout.source)?;
+            output.push_str(&format!(
+                "::gpui_pages::Layout {{ id: {id:?}, is_root: {is_root}, mount: ::gpui_pages::mount_layout::<{module}::{layout_type}> }},"
+            ));
+        }
+        output.push_str("] },\n");
+    }
+    output.push_str("];\n\npub const PAGE_ROUTES: ::gpui_pages::PageRoutes = ::gpui_pages::PageRoutes { routes: ROUTE_LIST, not_found: NOT_FOUND_ROUTES };\n");
+
+    let route_paths: Vec<&str> = routes.iter().map(|entry| entry.page.path.as_str()).collect();
+    emit_app_route_enum(&route_paths, &mut output)?;
+
     for entry in modules.values() {
         let module = rust_module(&entry.name);
         let component = &entry.component;
@@ -146,7 +207,316 @@ fn generate_parts(
     })
 }
 
-fn component_type(path: &Path, trait_name: &str) -> Result<(String, &'static str), GenerateError> {
+#[derive(Clone)]
+enum SegmentKind<'a> {
+    Static(&'a str),
+    Param(&'a str),
+}
+
+struct RouteSpec<'a> {
+    path: &'a str,
+    segments: Vec<SegmentKind<'a>>,
+    variant: String,
+}
+
+impl<'a> RouteSpec<'a> {
+    fn from_path(path: &'a str) -> Self {
+        let segments: Vec<SegmentKind<'a>> = if path == "/" {
+            Vec::new()
+        } else {
+            path.trim_start_matches('/')
+                .split('/')
+                .map(|seg| match seg.strip_prefix(':') {
+                    Some(param) => SegmentKind::Param(param),
+                    None => SegmentKind::Static(seg),
+                })
+                .collect()
+        };
+        let variant = default_variant_name(&segments);
+        Self {
+            path,
+            segments,
+            variant,
+        }
+    }
+
+    fn has_params(&self) -> bool {
+        self.segments
+            .iter()
+            .any(|seg| matches!(seg, SegmentKind::Param(_)))
+    }
+
+    fn params(&self) -> Vec<&'a str> {
+        self.segments
+            .iter()
+            .filter_map(|seg| match seg {
+                SegmentKind::Param(param) => Some(*param),
+                SegmentKind::Static(_) => None,
+            })
+            .collect()
+    }
+}
+
+fn default_variant_name(segments: &[SegmentKind<'_>]) -> String {
+    if segments.is_empty() {
+        return String::from("Index");
+    }
+    let mut name = String::new();
+    for seg in segments {
+        match seg {
+            SegmentKind::Static(s) | SegmentKind::Param(s) => name.push_str(&to_pascal_case(s)),
+        }
+    }
+    name
+}
+
+fn by_variant_name(segments: &[SegmentKind<'_>]) -> String {
+    if segments.is_empty() {
+        return String::from("Root");
+    }
+    let mut name = String::new();
+    for seg in segments {
+        match seg {
+            SegmentKind::Static(s) => name.push_str(&to_pascal_case(s)),
+            SegmentKind::Param(p) => {
+                name.push_str("By");
+                name.push_str(&to_pascal_case(p));
+            }
+        }
+    }
+    name
+}
+
+fn to_pascal_case(segment: &str) -> String {
+    let mut out = String::new();
+    for part in segment.split(['_', '-']).filter(|part| !part.is_empty()) {
+        let mut chars = part.chars();
+        if let Some(first) = chars.next() {
+            out.push(first.to_ascii_uppercase());
+            out.extend(chars);
+        }
+    }
+    if out.is_empty() {
+        String::from("Segment")
+    } else {
+        out
+    }
+}
+
+fn field_ident(name: &str) -> String {
+    if is_rust_keyword(name) {
+        format!("r#{name}")
+    } else {
+        name.to_owned()
+    }
+}
+
+fn is_rust_keyword(name: &str) -> bool {
+    matches!(
+        name,
+        "as" | "async"
+            | "await"
+            | "break"
+            | "const"
+            | "continue"
+            | "crate"
+            | "dyn"
+            | "else"
+            | "enum"
+            | "extern"
+            | "false"
+            | "fn"
+            | "for"
+            | "if"
+            | "impl"
+            | "in"
+            | "let"
+            | "loop"
+            | "match"
+            | "mod"
+            | "move"
+            | "mut"
+            | "pub"
+            | "ref"
+            | "return"
+            | "self"
+            | "Self"
+            | "static"
+            | "struct"
+            | "super"
+            | "trait"
+            | "true"
+            | "type"
+            | "unsafe"
+            | "use"
+            | "where"
+            | "while"
+            | "abstract"
+            | "become"
+            | "box"
+            | "do"
+            | "final"
+            | "macro"
+            | "override"
+            | "priv"
+            | "try"
+            | "typeof"
+            | "unsized"
+            | "virtual"
+            | "yield"
+            | "gen"
+    )
+}
+
+fn emit_app_route_enum(paths: &[&str], output: &mut String) -> Result<(), GenerateError> {
+    let mut specs: Vec<RouteSpec<'_>> = paths.iter().map(|path| RouteSpec::from_path(path)).collect();
+
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for spec in &specs {
+        *counts.entry(spec.variant.clone()).or_default() += 1;
+    }
+    for spec in &mut specs {
+        if counts.get(&spec.variant).copied().unwrap_or(0) > 1 {
+            if spec.path == "/" {
+                spec.variant = String::from("Root");
+            } else if spec.has_params() {
+                spec.variant = by_variant_name(&spec.segments);
+            }
+        }
+    }
+
+    let mut seen: HashMap<String, &str> = HashMap::new();
+    for spec in &specs {
+        if let Some(first) = seen.insert(spec.variant.clone(), spec.path) {
+            return Err(GenerateError::VariantCollision {
+                first: first.to_owned(),
+                second: spec.path.to_owned(),
+                variant: spec.variant.clone(),
+            });
+        }
+    }
+
+    output.push_str("\n#[derive(Debug, Clone, PartialEq, Eq, Hash)]\npub enum AppRoute {\n");
+    for spec in &specs {
+        let params = spec.params();
+        if params.is_empty() {
+            output.push_str(&format!("    {},\n", spec.variant));
+        } else {
+            let fields: Vec<String> = params
+                .iter()
+                .map(|param| format!("{}: String", field_ident(param)))
+                .collect();
+            output.push_str(&format!("    {} {{ {} }},\n", spec.variant, fields.join(", ")));
+        }
+    }
+    output.push_str("}\n\nimpl AppRoute {\n    pub fn to_path(&self) -> String {\n        match self {\n");
+    if specs.is_empty() {
+        output.push_str("            _ => unreachable!(),\n");
+    } else {
+        for spec in &specs {
+            let params = spec.params();
+            if params.is_empty() {
+                output.push_str(&format!(
+                    "            Self::{} => {:?}.to_owned(),\n",
+                    spec.variant, spec.path
+                ));
+            } else {
+                let bindings: Vec<String> = params.iter().map(|param| field_ident(param)).collect();
+                let mut fmt_str = String::new();
+                let mut args = Vec::new();
+                for seg in &spec.segments {
+                    fmt_str.push('/');
+                    match seg {
+                        SegmentKind::Static(s) => fmt_str.push_str(s),
+                        SegmentKind::Param(p) => {
+                            fmt_str.push_str("{}");
+                            args.push(format!(
+                                "::gpui_pages::percent_encode_segment({})",
+                                field_ident(p)
+                            ));
+                        }
+                    }
+                }
+                output.push_str(&format!(
+                    "            Self::{} {{ {} }} => format!({:?}, {}),\n",
+                    spec.variant,
+                    bindings.join(", "),
+                    fmt_str,
+                    args.join(", ")
+                ));
+            }
+        }
+    }
+    output.push_str("        }\n    }\n\n");
+    output.push_str(
+        "    pub fn with_query(&self, query: &str) -> String {\n        let path = self.to_path();\n        let query = query.strip_prefix('?').unwrap_or(query);\n        if query.is_empty() {\n            path\n        } else {\n            format!(\"{path}?{query}\")\n        }\n    }\n\n",
+    );
+    output.push_str("    pub fn from_path(raw: &str) -> Option<Self> {\n");
+    if specs.is_empty() {
+        output.push_str("        let _ = raw;\n        None\n    }\n");
+    } else {
+        output.push_str("        let normalized = ::gpui_pages::normalize_route_path(raw)?;\n");
+        let mut sorted: Vec<&RouteSpec<'_>> = specs.iter().collect();
+        sorted.sort_by(|left, right| {
+            let spec_cmp = |s: &RouteSpec<'_>| {
+                s.segments
+                    .iter()
+                    .map(|seg| matches!(seg, SegmentKind::Static(_)))
+                    .collect::<Vec<_>>()
+            };
+            spec_cmp(right)
+                .cmp(&spec_cmp(left))
+                .then_with(|| left.path.cmp(right.path))
+        });
+
+        for spec in sorted {
+            if !spec.has_params() {
+                output.push_str(&format!(
+                    "        if normalized == {:?} {{\n            return Some(Self::{});\n        }}\n",
+                    spec.path, spec.variant
+                ));
+            } else {
+                output.push_str("        {\n            let mut segments = normalized.trim_start_matches('/').split('/');\n            if let Some(matched) = (|| -> Option<Self> {\n");
+                let mut assignments = Vec::new();
+                for seg in &spec.segments {
+                    match seg {
+                        SegmentKind::Static(s) => {
+                            output.push_str(&format!(
+                                "                if segments.next()? != {:?} {{ return None; }}\n",
+                                s
+                            ));
+                        }
+                        SegmentKind::Param(p) => {
+                            let ident = field_ident(p);
+                            let temp = format!("__param_{p}");
+                            output.push_str(&format!(
+                                "                let {temp} = segments.next().filter(|s| !s.is_empty())?;\n"
+                            ));
+                            assignments.push(format!(
+                                "{ident}: ::gpui_pages::percent_decode({temp}).into_owned()"
+                            ));
+                        }
+                    }
+                }
+                output.push_str(&format!(
+                    "                if segments.next().is_some() {{ return None; }}\n                Some(Self::{} {{ {} }})\n            }})() {{\n                return Some(matched);\n            }}\n        }}\n",
+                    spec.variant,
+                    assignments.join(", ")
+                ));
+            }
+        }
+        output.push_str("        None\n    }\n");
+    }
+    output.push_str(
+        "}\n\nimpl ::std::fmt::Display for AppRoute {\n    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {\n        f.write_str(&self.to_path())\n    }\n}\n\nimpl ::gpui_pages::IntoRoutePath for AppRoute {\n    fn to_route_path(&self) -> ::std::borrow::Cow<'_, str> {\n        ::std::borrow::Cow::Owned(self.to_path())\n    }\n}\n",
+    );
+    Ok(())
+}
+
+fn component_type(
+    path: &Path,
+    allowed_traits: &[&'static str],
+) -> Result<(String, &'static str, &'static str), GenerateError> {
     use syn::{Item, PathArguments, Type, Visibility};
     let invalid = |reason| GenerateError::InvalidComponent {
         path: path.to_owned(),
@@ -159,19 +529,28 @@ fn component_type(path: &Path, trait_name: &str) -> Result<(String, &'static str
             return None;
         };
         let (_, trait_path, _) = implementation.trait_.as_ref()?;
-        trait_path
+        let matched = trait_path
             .segments
             .last()
-            .filter(|segment| segment.ident == trait_name)?;
-        Some(implementation)
+            .and_then(|segment| {
+                allowed_traits
+                    .iter()
+                    .find(|&&allowed| segment.ident == allowed)
+                    .copied()
+            })?;
+        Some((implementation, matched))
     });
-    let Some(implementation) = implementations.next() else {
+    let Some((implementation, matched_trait)) = implementations.next() else {
         return Err(invalid(format!(
-            "expected one top-level impl {trait_name} for a local struct"
+            "expected one top-level impl {} for a local struct",
+            allowed_traits.join(" or impl ")
         )));
     };
     if implementations.next().is_some() {
-        return Err(invalid(format!("multiple impl {trait_name} declarations")));
+        return Err(invalid(format!(
+            "multiple impl {} declarations",
+            allowed_traits.join("/")
+        )));
     }
     if let Type::Path(target) = implementation.self_ty.as_ref()
         && target.qself.is_none()
@@ -196,10 +575,10 @@ fn component_type(path: &Path, trait_name: &str) -> Result<(String, &'static str
         } else {
             "pub(crate)"
         };
-        return Ok((segment.ident.to_string(), visibility));
+        return Ok((segment.ident.to_string(), visibility, matched_trait));
     }
     Err(invalid(format!(
-        "impl {trait_name} must target a non-generic pub or pub(crate) struct declared in this file"
+        "impl {matched_trait} must target a non-generic pub or pub(crate) struct declared in this file"
     )))
 }
 
@@ -217,24 +596,66 @@ struct Module {
     trait_name: &'static str,
 }
 
+fn module_entry<'a>(
+    modules: &'a BTreeMap<&Path, Module>,
+    source: &Path,
+) -> Result<&'a Module, GenerateError> {
+    modules
+        .get(source)
+        .ok_or_else(|| GenerateError::MissingModule(source.to_owned()))
+}
+
 fn module_for<'a>(
     modules: &'a BTreeMap<&Path, Module>,
     source: &Path,
 ) -> Result<&'a str, GenerateError> {
-    modules
-        .get(source)
-        .map(|module| module.name.as_str())
-        .ok_or_else(|| GenerateError::MissingModule(source.to_owned()))
+    module_entry(modules, source).map(|module| module.name.as_str())
 }
 
 fn component_for<'a>(
     modules: &'a BTreeMap<&Path, Module>,
     source: &Path,
 ) -> Result<&'a str, GenerateError> {
-    modules
-        .get(source)
-        .map(|module| module.component.as_str())
-        .ok_or_else(|| GenerateError::MissingModule(source.to_owned()))
+    module_entry(modules, source).map(|module| module.component.as_str())
+}
+
+enum SpecialFileKind {
+    Page,
+    Layout,
+    NotFound,
+    Loading,
+    Error,
+}
+
+impl SpecialFileKind {
+    fn module_name(&self) -> &'static str {
+        match self {
+            Self::Page => INDEX,
+            Self::Layout => "layout",
+            Self::NotFound => "not_found",
+            Self::Loading => "loading",
+            Self::Error => "error",
+        }
+    }
+
+    fn file_name(&self) -> &'static str {
+        match self {
+            Self::Page => "mod.rs",
+            Self::Layout => "layout.rs",
+            Self::NotFound => "not_found.rs",
+            Self::Loading => "loading.rs",
+            Self::Error => "error.rs",
+        }
+    }
+
+    fn allowed_traits(&self) -> &'static [&'static str] {
+        match self {
+            Self::Page => &["Page", "AsyncPage"],
+            Self::Layout => &["PageLayout"],
+            Self::NotFound | Self::Loading => &["Page"],
+            Self::Error => &["ErrorPage"],
+        }
+    }
 }
 
 fn emit_node<'a>(
@@ -249,7 +670,7 @@ fn emit_node<'a>(
             return Err(GenerateError::IndexCollision(page.source.clone()));
         }
         emit_file(
-            INDEX,
+            SpecialFileKind::Page,
             &page.source,
             module,
             relative_directory,
@@ -260,6 +681,9 @@ fn emit_node<'a>(
         let name = component.trim_start_matches("r#");
         if name == INDEX
             || name == "layout" && node.layout.is_some()
+            || name == "not_found" && node.not_found.is_some()
+            || name == "loading" && node.loading.is_some()
+            || name == "error" && node.error.is_some()
             || node
                 .children
                 .keys()
@@ -275,8 +699,38 @@ fn emit_node<'a>(
     }
     if let Some(layout) = &node.layout {
         emit_file(
-            "layout",
+            SpecialFileKind::Layout,
             &layout.source,
+            module,
+            relative_directory,
+            modules,
+            output,
+        )?;
+    }
+    if let Some(not_found) = &node.not_found {
+        emit_file(
+            SpecialFileKind::NotFound,
+            &not_found.source,
+            module,
+            relative_directory,
+            modules,
+            output,
+        )?;
+    }
+    if let Some(loading) = &node.loading {
+        emit_file(
+            SpecialFileKind::Loading,
+            &loading.source,
+            module,
+            relative_directory,
+            modules,
+            output,
+        )?;
+    }
+    if let Some(error) = &node.error {
+        emit_file(
+            SpecialFileKind::Error,
+            &error.source,
             module,
             relative_directory,
             modules,
@@ -304,15 +758,15 @@ fn emit_node<'a>(
 }
 
 fn emit_file<'a>(
-    name: &str,
+    kind: SpecialFileKind,
     source: &'a Path,
     parent: &str,
     relative_directory: Option<&str>,
     modules: &mut BTreeMap<&'a Path, Module>,
     output: &mut String,
 ) -> Result<(), GenerateError> {
-    let is_page = name == INDEX;
-    let file = if is_page { "mod.rs" } else { "layout.rs" };
+    let name = kind.module_name();
+    let file = kind.file_name();
     let source_path = match relative_directory {
         Some(directory) => format!("{directory}{file}"),
         None => source
@@ -321,9 +775,8 @@ fn emit_file<'a>(
             .to_owned(),
     };
     let indent = "    ".repeat(parent.matches("::").count());
-    let trait_name = if is_page { "Page" } else { "PageLayout" };
-    let (component, visibility) = component_type(source, trait_name)?;
-    let module = if is_page {
+    let (component, visibility, trait_name) = component_type(source, kind.allowed_traits())?;
+    let module = if matches!(kind, SpecialFileKind::Page) {
         output.push_str(&format!(
             "{indent}#[path = {source_path:?}]\n{indent}mod {name};\n{indent}{visibility} use self::{name}::{component};\n"
         ));

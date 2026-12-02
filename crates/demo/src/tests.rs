@@ -1,16 +1,31 @@
-use crate::{PAGE_ROUTES, ROUTES, pages};
+use crate::{AppRoute, PAGE_ROUTES, ROUTES, pages};
 use gpui_pages::{
-    ApplicationExt, Layout, NavigationData, NavigationError, Page, PageManager, PageOptions, Route,
-    gpui::{App, AppContext, Context, IntoElement, Render, Window, div},
-    mount_layout, mount_page,
+    ApplicationExt, AsyncPage, ErrorPage, GuardContext, GuardDecision, IntoRoutePath, Layout,
+    NavigationData, NavigationError, NavigationEvent, Page, PageAnimation, PageError,
+    PageManager, PageMount, PageOptions, PagesConfig, Route, RouteParams,
+    gpui::{
+        App, AppContext, Context, IntoElement, Render, SharedString, Task, Window, WindowOptions,
+        div,
+    },
+    load_async_page, mount_error_page, mount_layout, mount_page, mount_simple_page,
 };
-use std::cell::{Cell, RefCell};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+    time::Duration,
+};
 
 thread_local! {
     static ROOT_MOUNTS: Cell<usize> = const { Cell::new(0) };
     static DASHBOARD_MOUNTS: Cell<usize> = const { Cell::new(0) };
     static REGISTER_MOUNTS: Cell<usize> = const { Cell::new(0) };
     static REGISTER_DATA: RefCell<Vec<RegisterData>> = const { RefCell::new(Vec::new()) };
+    static PARAMS_LOG: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    static DIRTY_ACTIVE: Cell<bool> = const { Cell::new(false) };
+    static ASYNC_LOAD_COUNT: Cell<usize> = const { Cell::new(0) };
+    static LOADING_MOUNTS: Cell<usize> = const { Cell::new(0) };
+    static ERROR_MESSAGES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    static WINDOW_MOUNT_CALLS: Cell<usize> = const { Cell::new(0) };
 }
 
 const TRACKED_LAYOUTS: &[Layout] = &[
@@ -34,37 +49,37 @@ const TRACKED_LAYOUTS: &[Layout] = &[
 
 #[test]
 fn reuses_dashboard_layout_between_sibling_routes() {
-    const ROUTES: &[Route] = &[
-        Route {
-            path: "/juanito",
-            mount: mount_page::<pages::dashboard::juanito::JuanitoPage>,
-            options: PageOptions::default,
-            layouts: TRACKED_LAYOUTS,
-        },
-        Route {
-            path: "/settings",
-            mount: mount_page::<pages::dashboard::settings::SettingsPage>,
-            options: PageOptions::default,
-            layouts: TRACKED_LAYOUTS,
-        },
-        Route {
-            path: "/bare",
-            mount: mount_page::<pages::dashboard::settings::SettingsPage>,
-            options: || PageOptions::default().without_root_layout(),
-            layouts: TRACKED_LAYOUTS,
-        },
-        Route {
-            path: "/:id",
-            mount: mount_page::<pages::dashboard::_id::DashboardItem>,
-            options: PageOptions::default,
-            layouts: TRACKED_LAYOUTS,
-        },
+    const TEST_ROUTES: &[Route] = &[
+        Route::sync(
+            "/juanito",
+            mount_page::<pages::dashboard::juanito::JuanitoPage>,
+            TRACKED_LAYOUTS,
+            PageOptions::default,
+        ),
+        Route::sync(
+            "/settings",
+            mount_page::<pages::dashboard::settings::SettingsPage>,
+            TRACKED_LAYOUTS,
+            PageOptions::default,
+        ),
+        Route::sync(
+            "/bare",
+            mount_page::<pages::dashboard::settings::SettingsPage>,
+            TRACKED_LAYOUTS,
+            || PageOptions::default().without_root_layout(),
+        ),
+        Route::sync(
+            "/:id",
+            mount_page::<pages::dashboard::_id::DashboardItem>,
+            TRACKED_LAYOUTS,
+            PageOptions::default,
+        ),
     ];
     gpui_platform::headless().use_pages().run_with(|cx| {
-        cx.quit();
         verifies_one_shot_navigation_data(cx);
+        ROOT_MOUNTS.with(|count| count.set(0));
         DASHBOARD_MOUNTS.with(|count| count.set(0));
-        let manager = PageManager::new(ROUTES, "/juanito", cx).expect("mount Juanito");
+        let manager = PageManager::new(TEST_ROUTES, "/juanito", cx).expect("mount Juanito");
         cx.new(|_| manager).update(cx, |manager, cx| {
             assert!(!manager.can_back());
             assert!(!manager.can_forward());
@@ -93,20 +108,22 @@ fn reuses_dashboard_layout_between_sibling_routes() {
             assert_eq!(manager.current_path(), "/juanito");
             assert!(!manager.forward(cx));
             manager
-                .navigate("/42?tab=details&flag", cx)
+                .navigate("/42/?tab=details&flag#top", cx)
                 .expect("open item 42");
             assert_eq!(manager.current_path(), "/42");
             assert_eq!(manager.param("id"), Some("42"));
-            assert_eq!(manager.query("tab"), Some("details"));
-            assert_eq!(manager.query("flag"), Some(""));
+            assert_eq!(manager.params().parse::<u64>("id"), Some(Ok(42)));
+            assert_eq!(manager.query("tab").as_deref(), Some("details"));
+            assert_eq!(manager.query("flag").as_deref(), Some(""));
             assert_eq!(manager.query("missing"), None);
             assert_eq!(manager.query_string(), Some("tab=details&flag"));
+            assert_eq!(manager.fragment(), Some("top"));
             manager
                 .navigate("/42?tab=logs", cx)
                 .expect("update query on same path");
-            assert_eq!(manager.query("tab"), Some("logs"));
+            assert_eq!(manager.query("tab").as_deref(), Some("logs"));
             assert!(manager.back(cx));
-            assert_eq!(manager.query("tab"), Some("details"));
+            assert_eq!(manager.query("tab").as_deref(), Some("details"));
             manager.navigate("/73", cx).expect("open item 73");
             assert_eq!(manager.current_path(), "/73");
             assert_eq!(manager.param("id"), Some("73"));
@@ -125,7 +142,7 @@ fn reuses_dashboard_layout_between_sibling_routes() {
         });
         DASHBOARD_MOUNTS.with(|count| assert_eq!(count.get(), 1));
         ROOT_MOUNTS.with(|count| assert_eq!(count.get(), 1));
-        let bare = PageManager::new(ROUTES, "/bare", cx).expect("mount without root");
+        let bare = PageManager::new(TEST_ROUTES, "/bare", cx).expect("mount without root");
         ROOT_MOUNTS.with(|count| assert_eq!(count.get(), 1));
         DASHBOARD_MOUNTS.with(|count| assert_eq!(count.get(), 2));
         cx.new(|_| bare).update(cx, |manager, cx| {
@@ -136,19 +153,23 @@ fn reuses_dashboard_layout_between_sibling_routes() {
         DASHBOARD_MOUNTS.with(|count| assert_eq!(count.get(), 4));
         let manager = PageManager::new(PAGE_ROUTES, "/", cx).expect("mount the generated index");
         cx.new(|_| manager).update(cx, |manager, cx| {
-            assert_eq!(manager.current_title(), Some("Home"));
+            assert_eq!(manager.current_title(cx).as_deref(), Some("Home"));
             manager
-                .navigate("/profile", cx)
+                .navigate(AppRoute::Profile, cx)
                 .expect("start opening Profile");
-            assert_eq!(manager.current_title(), Some("Profile"));
+            assert_eq!(manager.current_title(cx).as_deref(), Some("Profile"));
             manager
-                .navigate("/dashboard/settings", cx)
+                .navigate(AppRoute::DashboardSettings, cx)
                 .expect("interrupt the Profile transition");
             assert_eq!(manager.current_path(), "/dashboard/settings");
-            assert_eq!(manager.current_title(), None);
+            assert_eq!(manager.current_title(cx), None);
             assert!(manager.back(cx));
-            assert_eq!(manager.current_title(), Some("Profile"));
+            assert_eq!(manager.current_title(cx).as_deref(), Some("Profile"));
         });
+        cx.spawn(async move |cx| {
+            cx.update(|cx| cx.quit());
+        })
+        .detach();
     });
 }
 
@@ -184,25 +205,27 @@ impl Render for RegisterPage {
 }
 
 fn verifies_one_shot_navigation_data(cx: &mut App) {
-    const ROUTES: &[Route] = &[
-        Route {
-            path: "/",
-            mount: mount_page::<pages::HomePage>,
-            options: PageOptions::default,
-            layouts: &[],
-        },
-        Route {
-            path: "/register",
-            mount: mount_page::<RegisterPage>,
-            options: PageOptions::default,
-            layouts: &[],
-        },
+    const TEST_ROUTES: &[Route] = &[
+        Route::sync(
+            "/",
+            mount_page::<pages::HomePage>,
+            &[],
+            PageOptions::default,
+        ),
+        Route::sync(
+            "/register",
+            mount_page::<RegisterPage>,
+            &[],
+            PageOptions::default,
+        ),
     ];
     let data = || RegisterData {
         email: "demo@example.test".into(),
         password: "example-only".into(),
     };
-    let manager = PageManager::new(ROUTES, "/", cx).expect("mount Home");
+    REGISTER_MOUNTS.with(|count| count.set(0));
+    REGISTER_DATA.with_borrow_mut(Vec::clear);
+    let manager = PageManager::new(TEST_ROUTES, "/", cx).expect("mount Home");
     cx.new(|_| manager).update(cx, |manager, cx| {
         assert!(matches!(
             manager.navigate_with("/missing", data(), cx),
@@ -246,6 +269,510 @@ fn compiles_page_modules_and_inherits_layouts() {
                 dashboard
             ),
             ("/profile", "pages::profile", root),
+            (
+                "/user-profile/:id",
+                "pages::user_profile::_id",
+                root
+            ),
         ]
     );
+}
+
+#[test]
+fn app_route_round_trip_and_precedence() {
+    assert_eq!(AppRoute::Index.to_path(), "/");
+    assert_eq!(AppRoute::DashboardSettings.to_path(), "/dashboard/settings");
+    let encoded = AppRoute::UserProfileId {
+        id: "juan perez".into(),
+    };
+    assert_eq!(encoded.to_path(), "/user-profile/juan%20perez");
+    assert_eq!(
+        encoded.with_query("tab=overview"),
+        "/user-profile/juan%20perez?tab=overview"
+    );
+    assert_eq!(
+        AppRoute::from_path("/user-profile/juan%20perez/?tab=1#bio"),
+        Some(encoded)
+    );
+    assert_eq!(
+        AppRoute::from_path("/dashboard/settings"),
+        Some(AppRoute::DashboardSettings)
+    );
+    assert_eq!(
+        AppRoute::from_path("/dashboard/42"),
+        Some(AppRoute::DashboardId { id: "42".into() })
+    );
+    assert_eq!(AppRoute::from_path("/unknown/path"), None);
+    let path: std::borrow::Cow<'_, str> = AppRoute::Profile.to_route_path();
+    assert_eq!(path.as_ref(), "/profile");
+}
+
+struct ParamsProbePage;
+
+impl Page for ParamsProbePage {
+    fn new(_: &mut Context<Self>) -> Self {
+        Self
+    }
+
+    fn on_params(&mut self, params: &RouteParams, _: &mut Context<Self>) {
+        PARAMS_LOG.with_borrow_mut(|log| {
+            log.push(format!(
+                "{}:{}",
+                params.path(),
+                params.get("id").unwrap_or("none")
+            ));
+        });
+    }
+
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+    }
+}
+
+impl Render for ParamsProbePage {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        Page::render(self, window, cx)
+    }
+}
+
+#[test]
+fn on_params_receives_incoming_params_without_stale_state() {
+    const TEST_ROUTES: &[Route] = &[Route::sync(
+        "/items/:id",
+        mount_page::<ParamsProbePage>,
+        &[],
+        PageOptions::default,
+    )];
+    PARAMS_LOG.with_borrow_mut(Vec::clear);
+    gpui_platform::headless().use_pages().run_with(|cx| {
+        let manager = PageManager::new(TEST_ROUTES, "/items/10", cx).expect("mount 10");
+        cx.new(|_| manager).update(cx, |manager, cx| {
+            manager.navigate("/items/25", cx).expect("navigate 25");
+            assert!(manager.back(cx));
+        });
+        PARAMS_LOG.with_borrow(|log| {
+            assert_eq!(
+                log.as_slice(),
+                ["/items/10:10", "/items/25:25", "/items/10:10"]
+            );
+        });
+        cx.spawn(async move |cx| {
+            cx.update(|cx| cx.quit());
+        })
+        .detach();
+    });
+}
+
+#[test]
+fn emits_navigation_events_and_supports_not_found_titles_and_active_matching() {
+    gpui_platform::headless().use_pages().run_with(|cx| {
+        let events: Rc<RefCell<Vec<NavigationEvent>>> = Rc::default();
+        let manager = PageManager::new(PAGE_ROUTES, "/", cx).expect("mount Home");
+        let entity = cx.new(|_| manager);
+        let events_clone = events.clone();
+        let _sub = cx.subscribe(&entity, move |_, event, _| {
+            events_clone.borrow_mut().push(event.clone());
+        });
+
+        entity.update(cx, |manager, cx| {
+            assert!(manager.is_exact_active("/"));
+            assert!(manager.is_active("/"));
+            assert!(!manager.is_active("/dashboard"));
+
+            manager
+                .navigate(AppRoute::DashboardId { id: "42".into() }, cx)
+                .expect("navigate item 42");
+            assert!(manager.is_active("/dashboard"));
+            assert!(!manager.is_exact_active("/dashboard"));
+            assert!(manager.is_exact_active("/dashboard/42"));
+            assert!(!manager.is_active("/dash"));
+            assert_eq!(manager.current_title(cx).as_deref(), Some("Item 42"));
+
+            manager.set_title("Custom Title", cx);
+            assert_eq!(manager.current_title(cx).as_deref(), Some("Custom Title"));
+            manager.clear_title(cx);
+            assert_eq!(manager.current_title(cx).as_deref(), Some("Item 42"));
+
+            manager
+                .navigate("/missing-route", cx)
+                .expect("not_found.rs handles unknown route");
+            assert_eq!(manager.current_path(), "/missing-route");
+            assert_eq!(manager.current_title(cx).as_deref(), Some("Not Found"));
+        });
+
+        let recorded = events.borrow();
+        assert!(recorded.iter().any(|e| matches!(
+            e,
+            NavigationEvent::NotFound { path } if path.as_ref() == "/missing-route"
+        )));
+        assert!(recorded.iter().any(|e| matches!(
+            e,
+            NavigationEvent::DidNavigate { to, .. } if to.as_ref() == "/dashboard/42"
+        )));
+
+        cx.spawn(async move |cx| {
+            cx.update(|cx| cx.quit());
+        })
+        .detach();
+    });
+}
+
+struct DirtyPage;
+
+impl Page for DirtyPage {
+    fn new(_: &mut Context<Self>) -> Self {
+        Self
+    }
+
+    fn before_leave(&mut self, _: &str, _: &mut Context<Self>) -> GuardDecision {
+        if DIRTY_ACTIVE.with(Cell::get) {
+            GuardDecision::cancel_with_reason("unsaved changes")
+        } else {
+            GuardDecision::Allow
+        }
+    }
+
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+    }
+}
+
+impl Render for DirtyPage {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        Page::render(self, window, cx)
+    }
+}
+
+#[test]
+fn sync_guards_redirect_loops_and_before_leave() {
+    const TEST_ROUTES: &[Route] = &[
+        Route::sync("/", mount_page::<pages::HomePage>, &[], PageOptions::default),
+        Route::sync("/dirty", mount_page::<DirtyPage>, &[], PageOptions::default),
+        Route::sync(
+            "/protected",
+            mount_page::<pages::profile::ProfilePage>,
+            &[],
+            PageOptions::default,
+        ),
+        Route::sync(
+            "/login",
+            mount_page::<pages::dashboard::settings::SettingsPage>,
+            &[],
+            PageOptions::default,
+        ),
+        Route::sync(
+            "/loop-a",
+            mount_page::<pages::HomePage>,
+            &[],
+            PageOptions::default,
+        ),
+        Route::sync(
+            "/loop-b",
+            mount_page::<pages::HomePage>,
+            &[],
+            PageOptions::default,
+        ),
+    ];
+    gpui_platform::headless().use_pages().run_with(|cx| {
+        let config = PagesConfig::new()
+            .max_redirects(3)
+            .guard(|ctx: &GuardContext, _| match ctx.to.as_ref() {
+                "/protected" => GuardDecision::redirect("/login"),
+                "/loop-a" => GuardDecision::redirect("/loop-b"),
+                "/loop-b" => GuardDecision::redirect("/loop-a"),
+                "/forbidden" => GuardDecision::cancel_with_reason("denied"),
+                _ => GuardDecision::Allow,
+            });
+        let manager = PageManager::with_config(TEST_ROUTES, "/", config, cx).expect("mount");
+        cx.new(|_| manager).update(cx, |manager, cx| {
+            manager
+                .navigate("/protected", cx)
+                .expect("redirect to login");
+            assert_eq!(manager.current_path(), "/login");
+
+            assert!(matches!(
+                manager.navigate("/loop-a", cx),
+                Err(NavigationError::RedirectLoop(_))
+            ));
+            assert_eq!(manager.current_path(), "/login");
+
+            DIRTY_ACTIVE.with(|d| d.set(true));
+            manager.navigate("/dirty", cx).expect("enter dirty");
+            assert!(matches!(
+                manager.navigate("/", cx),
+                Err(NavigationError::Blocked(Some(reason))) if reason == "unsaved changes"
+            ));
+            assert!(!manager.back(cx));
+            assert_eq!(manager.current_path(), "/dirty");
+
+            manager
+                .force_navigate("/", cx)
+                .expect("force_navigate bypasses before_leave");
+            assert_eq!(manager.current_path(), "/");
+            DIRTY_ACTIVE.with(|d| d.set(false));
+        });
+
+        cx.spawn(async move |cx| {
+            cx.update(|cx| cx.quit());
+        })
+        .detach();
+    });
+}
+
+struct TestLoadingPage;
+
+impl Page for TestLoadingPage {
+    fn new(_: &mut Context<Self>) -> Self {
+        LOADING_MOUNTS.with(|c| c.set(c.get() + 1));
+        Self
+    }
+
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+    }
+}
+
+impl Render for TestLoadingPage {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        Page::render(self, window, cx)
+    }
+}
+
+struct TestErrorPage;
+
+impl ErrorPage for TestErrorPage {
+    fn new(error: PageError, _: &mut Context<Self>) -> Self {
+        ERROR_MESSAGES.with_borrow_mut(|msgs| msgs.push(error.message.to_string()));
+        Self
+    }
+
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+    }
+}
+
+impl Render for TestErrorPage {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        ErrorPage::render(self, window, cx)
+    }
+}
+
+struct TestAsyncPage {
+    value: String,
+}
+
+impl AsyncPage for TestAsyncPage {
+    type Data = String;
+    type Error = String;
+
+    fn load(params: RouteParams, cx: &mut App) -> Task<Result<Self::Data, Self::Error>> {
+        let id = params.get("id").unwrap_or_default().to_owned();
+        cx.spawn(async move |cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(20))
+                .await;
+            let count = ASYNC_LOAD_COUNT.with(|c| {
+                let next = c.get() + 1;
+                c.set(next);
+                next
+            });
+            if id == "fail" && count == 1 {
+                return Err("boom".to_owned());
+            }
+            Ok(format!("loaded:{id}:{count}"))
+        })
+    }
+
+    fn new(data: Self::Data, _: &mut Context<Self>) -> Self {
+        Self { value: data }
+    }
+
+    fn title(&self, _: &App) -> Option<SharedString> {
+        Some(self.value.clone().into())
+    }
+
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+    }
+}
+
+impl Render for TestAsyncPage {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        AsyncPage::render(self, window, cx)
+    }
+}
+
+#[test]
+fn async_guards_loaders_error_reload_and_cancellation() {
+    const TEST_ROUTES: &[Route] = &[
+        Route::sync("/", mount_page::<pages::HomePage>, &[], PageOptions::default),
+        Route {
+            path: "/async/:id",
+            mount: PageMount::Async(load_async_page::<TestAsyncPage>),
+            layouts: &[],
+            options: <TestAsyncPage as AsyncPage>::options,
+            loading: Some(mount_simple_page::<TestLoadingPage>),
+            error: Some(mount_error_page::<TestErrorPage>),
+        },
+        Route::sync(
+            "/sync-dest",
+            mount_page::<pages::dashboard::settings::SettingsPage>,
+            &[],
+            PageOptions::default,
+        ),
+    ];
+
+    ASYNC_LOAD_COUNT.with(|c| c.set(0));
+    LOADING_MOUNTS.with(|c| c.set(0));
+    ERROR_MESSAGES.with_borrow_mut(Vec::clear);
+
+    gpui_platform::headless().use_pages().run_with(|cx| {
+        let config = PagesConfig::new().async_guard(|ctx, cx| {
+            cx.spawn(async move |cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(5))
+                    .await;
+                if ctx.to.as_ref() == "/async/blocked" {
+                    GuardDecision::cancel_with_reason("async denied")
+                } else {
+                    GuardDecision::Allow
+                }
+            })
+        });
+        let manager = PageManager::with_config(TEST_ROUTES, "/", config, cx).expect("mount");
+        let entity = cx.new(|_| manager);
+
+        cx.spawn(async move |cx| {
+            // 1. Blocked by async guard
+            let _ = entity.update(cx, |manager, cx| manager.navigate("/async/blocked", cx));
+            cx.background_executor()
+                .timer(Duration::from_millis(20))
+                .await;
+            let current = entity.read_with(cx, |m, _| m.current_path().to_owned());
+            assert_eq!(current, "/");
+
+            // 2. Async error + reload retry
+            let _ = entity.update(cx, |manager, cx| manager.navigate("/async/fail", cx));
+            cx.background_executor()
+                .timer(Duration::from_millis(50))
+                .await;
+            ERROR_MESSAGES.with_borrow(|msgs| assert_eq!(msgs.as_slice(), ["boom"]));
+            entity.update(cx, |manager, cx| manager.reload(cx));
+            cx.background_executor()
+                .timer(Duration::from_millis(50))
+                .await;
+            let title = entity.read_with(cx, |m, cx| m.current_title(cx));
+            assert_eq!(title.as_deref(), Some("loaded:fail:2"));
+
+            // 3. Cancellation when navigating away mid-load
+            let _ = entity.update(cx, |manager, cx| manager.navigate("/async/slow", cx));
+            cx.background_executor()
+                .timer(Duration::from_millis(10))
+                .await;
+            let _ = entity.update(cx, |manager, cx| manager.navigate("/sync-dest", cx));
+            cx.background_executor()
+                .timer(Duration::from_millis(50))
+                .await;
+            let current = entity.read_with(cx, |m, _| m.current_path().to_owned());
+            assert_eq!(current, "/sync-dest");
+            LOADING_MOUNTS.with(|c| assert!(c.get() >= 2));
+
+            cx.update(|cx| cx.quit());
+        })
+        .detach();
+    });
+}
+
+struct MountHookPage;
+
+impl Page for MountHookPage {
+    fn new(_: &mut Context<Self>) -> Self {
+        Self
+    }
+
+    fn on_mount(&mut self, _: &mut Window, _: &mut Context<Self>) {
+        WINDOW_MOUNT_CALLS.with(|c| c.set(c.get() + 1));
+    }
+
+    fn options() -> PageOptions {
+        PageOptions::default()
+            .title("Mounted")
+            .on_open(PageAnimation::SlideFade)
+            .duration(Duration::from_millis(15))
+    }
+
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+    }
+}
+
+impl Render for MountHookPage {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        Page::render(self, window, cx)
+    }
+}
+
+#[test]
+fn window_attach_resets_title_runs_on_mount_and_unmounts_transition() {
+    const TEST_ROUTES: &[Route] = &[
+        Route::sync("/", mount_page::<MountHookPage>, &[], MountHookPage::options),
+        Route::sync(
+            "/untitled",
+            mount_page::<pages::dashboard::settings::SettingsPage>,
+            &[],
+            PageOptions::default,
+        ),
+    ];
+    WINDOW_MOUNT_CALLS.with(|c| c.set(0));
+
+    gpui_platform::headless().use_pages().run_with(|cx| {
+        let mut window_options = WindowOptions::default();
+        window_options.titlebar.get_or_insert_default().title = Some("Base Title".into());
+        let manager = PageManager::new(TEST_ROUTES, "/", cx).expect("mount");
+        let manager = cx.new(|_| manager);
+        let manager_for_window = manager.clone();
+        let window_handle = cx
+            .open_window(window_options, move |window, cx| {
+                window.set_window_title("Base Title");
+                PageManager::attach(&manager_for_window, window, cx);
+                manager_for_window
+            })
+            .expect("open headless window");
+
+        cx.spawn(async move |cx| {
+            // Render once so on_mount drains and transition completes after 15ms
+            let _ = window_handle.update(cx, |_, window, cx| {
+                window.refresh();
+                let _ = cx;
+            });
+            cx.background_executor()
+                .timer(Duration::from_millis(40))
+                .await;
+            let title = window_handle
+                .update(cx, |_, window, _| window.window_title())
+                .expect("read title");
+            assert_eq!(title, "Mounted");
+
+            // Navigate to untitled page and verify title resets to "Base Title"
+            let _ = manager.update(cx, |m, cx| m.navigate("/untitled", cx));
+            cx.background_executor()
+                .timer(Duration::from_millis(10))
+                .await;
+            let title = window_handle
+                .update(cx, |_, window, _| window.window_title())
+                .expect("read reset title");
+            assert_eq!(title, "Base Title");
+
+            // Navigate back to MountHookPage (direction::Back) and verify on_mount increments
+            let _ = manager.update(cx, |m, cx| m.back(cx));
+            let _ = window_handle.update(cx, |_, window, _| window.refresh());
+            cx.background_executor()
+                .timer(Duration::from_millis(40))
+                .await;
+            WINDOW_MOUNT_CALLS.with(|c| assert!(c.get() >= 1));
+
+            cx.update(|cx| cx.quit());
+        })
+        .detach();
+    });
 }

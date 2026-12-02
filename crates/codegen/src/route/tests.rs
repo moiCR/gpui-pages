@@ -306,11 +306,14 @@ fn ignores_standalone_pages_and_auxiliary_files() -> Result<(), Box<dyn std::err
 
 #[test]
 fn reports_the_path_of_an_invalid_page_name() -> Result<(), Box<dyn std::error::Error>> {
-    let fixture = Fixture::new()?;
-    let invalid = fixture.add("bad-name/mod.rs")?;
-    assert!(
-        matches!(RouteNode::discover(&fixture.0), Err(DiscoveryError::InvalidName(path)) if Some(path.as_path()) == invalid.parent())
-    );
+    for bad in ["bad--name", "-bad", "bad-", "1bad", "bad.name"] {
+        let fixture = Fixture::new()?;
+        let invalid = fixture.add(&format!("{bad}/mod.rs"))?;
+        assert!(
+            matches!(RouteNode::discover(&fixture.0), Err(DiscoveryError::InvalidName(path)) if Some(path.as_path()) == invalid.parent()),
+            "expected InvalidName for {bad}"
+        );
+    }
     Ok(())
 }
 
@@ -396,5 +399,88 @@ fn rejects_duplicate_and_ambiguous_routes_across_route_groups()
             Err(DiscoveryError::InvalidName(path)) if Some(path.as_path()) == page.parent()
         ));
     }
+    Ok(())
+}
+
+#[test]
+fn supports_kebab_case_directories_and_rejects_module_collisions()
+-> Result<(), Box<dyn std::error::Error>> {
+    let fixture = Fixture::new()?;
+    let page = fixture.add("user-settings/mod.rs")?;
+    fs::write(
+        &page,
+        "pub struct UserSettings; impl Page for UserSettings {}",
+    )?;
+    let generated = crate::generate::generate_tracking(&fixture.0, |_| {})?;
+    assert!(generated.modules.contains("#[path = \"pages/user-settings\"]"));
+    assert!(generated.modules.contains("pub mod r#user_settings {"));
+    assert!(generated.registry.contains("path: \"/user-settings\""));
+    assert!(generated.registry.contains("UserSettings,"));
+
+    let collision = Fixture::new()?;
+    let first = collision.add("user-settings/mod.rs")?;
+    let second = collision.add("user_settings/mod.rs")?;
+    assert!(matches!(
+        RouteNode::discover(&collision.0),
+        Err(DiscoveryError::ModuleCollision { first: left, second: right, ident })
+            if Some(left.as_path()) == first.parent()
+                && Some(right.as_path()) == second.parent()
+                && ident == "user_settings"
+    ));
+    Ok(())
+}
+
+#[test]
+fn discovers_special_files_async_pages_app_route_and_directories()
+-> Result<(), Box<dyn std::error::Error>> {
+    let fixture = Fixture::new()?;
+    let root_page = fixture.add("mod.rs")?;
+    let root_nf = fixture.add("not_found.rs")?;
+    let root_loading = fixture.add("loading.rs")?;
+    let root_error = fixture.add("error.rs")?;
+    let dash_nf = fixture.add("dashboard/not_found.rs")?;
+    let dash_id = fixture.add("dashboard/_id/mod.rs")?;
+    let dash_static_id = fixture.add("dashboard/id/mod.rs")?;
+    let async_page = fixture.add("user-profile/_user_id/mod.rs")?;
+    let nested_loading = fixture.add("user-profile/loading.rs")?;
+
+    fs::write(&root_page, "pub struct Home; impl Page for Home {}")?;
+    fs::write(&root_nf, "pub struct RootNotFound; impl Page for RootNotFound {}")?;
+    fs::write(&root_loading, "pub struct RootLoading; impl Page for RootLoading {}")?;
+    fs::write(&root_error, "pub struct RootError; impl ErrorPage for RootError {}")?;
+    fs::write(&dash_nf, "pub struct DashNotFound; impl Page for DashNotFound {}")?;
+    fs::write(&dash_id, "pub struct DashItem; impl Page for DashItem {}")?;
+    fs::write(&dash_static_id, "pub struct DashStatic; impl Page for DashStatic {}")?;
+    fs::write(&async_page, "pub struct UserProfile; impl AsyncPage for UserProfile {}")?;
+    fs::write(&nested_loading, "pub struct ProfileLoading; impl Page for ProfileLoading {}")?;
+
+    let root = RouteNode::discover(&fixture.0)?;
+    let nf_table = root.not_found_table();
+    assert_eq!(
+        nf_table
+            .iter()
+            .map(|entry| entry.prefix.as_str())
+            .collect::<Vec<_>>(),
+        ["/dashboard", "/"]
+    );
+
+    let mut tracked = Vec::new();
+    let generated = crate::generate::generate_tracking(&fixture.0, |path| {
+        tracked.push(path.to_owned());
+    })?;
+    assert!(tracked.contains(&fixture.0.join("src/pages")));
+    assert!(tracked.contains(&fixture.0.join("src/pages/user-profile")));
+    assert!(tracked.contains(&fixture.0.join("src/pages/user-profile/_user_id")));
+
+    assert!(generated.registry.contains("PageMount::Async(::gpui_pages::load_async_page::<r#pages::r#user_profile::r#_user_id::UserProfile>)"));
+    assert!(generated.registry.contains("mount_simple_page::<r#pages::r#user_profile::r#loading::ProfileLoading>"));
+    assert!(generated.registry.contains("mount_error_page::<r#pages::r#error::RootError>"));
+    assert!(generated.registry.contains("const NOT_FOUND_ROUTES: &[::gpui_pages::NotFoundRoute]"));
+    assert!(generated.registry.contains("pub enum AppRoute"));
+    assert!(generated.registry.contains("Index,"));
+    assert!(generated.registry.contains("DashboardId,"));
+    assert!(generated.registry.contains("DashboardById { id: String },"));
+    assert!(generated.registry.contains("UserProfileUserId { user_id: String },"));
+    assert!(generated.registry.contains("impl ::gpui_pages::gpui::Render for r#pages::r#error::RootError"));
     Ok(())
 }

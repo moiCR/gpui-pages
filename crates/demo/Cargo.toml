@@ -12,7 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 gpui-pages = { path = "../pages" }
-gpui_platform = { package = "gpui-pre-platform", version = "=0.3.12" }
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.15" }
 
 [build-dependencies]
 gpui-pages = { path = "../pages", default-features = false, features = ["codegen"] }

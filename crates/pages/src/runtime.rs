@@ -1,16 +1,38 @@
-use crate::transition::Transition;
-pub use crate::transition::{PageAnimation, PageOptions, PagesConfig};
+use crate::{
+    guard::NavigationGuard,
+    transition::{NavigationDirection, Transition},
+    url::{ParsedLocation, parse_location},
+};
+pub use crate::{
+    guard::{GuardContext, GuardDecision},
+    link::Link,
+    loader::{
+        AsyncPage, ErrorPage, LoadedPageFactory, PageError, load_async_page, mount_error_page,
+        mount_simple_page,
+    },
+    transition::{PageAnimation, PageOptions, PagesConfig},
+    url::{
+        IntoRoutePath, RouteParams, normalize_route_path, percent_decode, percent_encode_segment,
+    },
+};
 pub use gpui;
 use gpui::{
-    AnyView, App, AppContext, Application, Context, Entity, Global, IntoElement, ParentElement,
-    Render, SharedString, Styled, Subscription, WeakEntity, Window, WindowId, WindowOptions, div,
+    AnyView, App, AppContext, Application, Context, Empty, Entity, EventEmitter, Global,
+    IntoElement, ParentElement, Render, SharedString, Styled, Subscription, Task, WeakEntity,
+    Window, WindowId, WindowOptions, div,
 };
 pub use gpui_pages_macros::include_pages;
-use std::{any::Any, collections::HashMap, rc::Rc};
+use std::{any::Any, borrow::Cow, collections::HashMap, ops::Deref};
 
 struct PagesEnabled;
 
 impl Global for PagesEnabled {}
+
+pub fn init(cx: &mut App) {
+    if cx.try_global::<PagesEnabled>().is_none() {
+        cx.set_global(PagesEnabled);
+    }
+}
 
 struct AttachedRouter {
     manager: WeakEntity<PageManager>,
@@ -18,26 +40,50 @@ struct AttachedRouter {
 }
 
 #[derive(Default)]
-struct WindowRouters(HashMap<WindowId, AttachedRouter>);
+struct WindowRouters {
+    routers: HashMap<WindowId, AttachedRouter>,
+    _closed_subscription: Option<Subscription>,
+}
 
 impl Global for WindowRouters {}
 
 fn register_window_router(window: &mut Window, manager: &Entity<PageManager>, cx: &mut App) {
     let window_handle = window.window_handle();
-    if let Some(title) = manager.read(cx).current_title() {
-        window.set_window_title(title);
+    let initial_title = window.window_title();
+    let default_title = (!initial_title.is_empty()).then(|| SharedString::from(initial_title));
+    if let Some(title) = manager.read(cx).current_title(cx) {
+        window.set_window_title(&title);
     }
     let subscription = cx.observe(manager, move |manager, cx| {
-        let Some(title) = manager.read(cx).current_title() else {
-            return;
-        };
+        let title = manager
+            .read(cx)
+            .current_title(cx)
+            .or_else(|| default_title.clone())
+            .unwrap_or_default();
         let _ = window_handle.update(cx, |_, window, _| {
-            window.set_window_title(title);
+            window.set_window_title(&title);
         });
     });
+    let closed_subscription = if cx
+        .try_global::<WindowRouters>()
+        .is_none_or(|routers| routers._closed_subscription.is_none())
+    {
+        Some(cx.on_window_closed(|cx, window_id| {
+            if cx.has_global::<WindowRouters>() {
+                cx.global_mut::<WindowRouters>().routers.remove(&window_id);
+            }
+        }))
+    } else {
+        None
+    };
     let routers = cx.default_global::<WindowRouters>();
-    routers.0.retain(|_, entry| entry.manager.is_upgradable());
-    routers.0.insert(
+    if closed_subscription.is_some() {
+        routers._closed_subscription = closed_subscription;
+    }
+    routers
+        .routers
+        .retain(|_, entry| entry.manager.is_upgradable());
+    routers.routers.insert(
         window_handle.window_id(),
         AttachedRouter {
             manager: manager.downgrade(),
@@ -70,17 +116,17 @@ impl PagesApplication {
         self
     }
 
-    pub fn routes(self, routes: &'static [Route]) -> RoutedApplication {
+    pub fn routes(self, routes: impl IntoRouteTable) -> RoutedApplication {
         RoutedApplication {
             application: self,
-            routes,
+            table: routes.into_route_table(),
             window_options: WindowOptions::default(),
         }
     }
 
     pub fn run_with(self, launch: impl FnOnce(&mut App) + 'static) {
         self.application.run(move |cx| {
-            cx.set_global(PagesEnabled);
+            init(cx);
             launch(cx);
         });
     }
@@ -88,7 +134,7 @@ impl PagesApplication {
 
 pub struct RoutedApplication {
     application: PagesApplication,
-    routes: &'static [Route],
+    table: PageRoutes,
     window_options: WindowOptions,
 }
 
@@ -99,10 +145,16 @@ impl RoutedApplication {
     }
 
     pub fn run(self) {
-        let config = self.application.config;
+        let config = self.application.config.clone();
+        let table = self.table;
         self.application.run_with(move |cx| {
-            let manager = match PageManager::with_config(self.routes, "/", config, cx) {
-                Ok(manager) => cx.new(|_| manager),
+            let manager = match PageManager::with_config(table, "/", config, cx) {
+                Ok(manager) => {
+                    let entity = cx.new(|_| manager);
+                    PageManager::bind_initial_transition(&entity, cx);
+                    entity.update(cx, |manager, cx| manager.start_initial_load(cx));
+                    entity
+                }
                 Err(error) => {
                     eprintln!("{error}");
                     cx.quit();
@@ -114,8 +166,8 @@ impl RoutedApplication {
                 .titlebar
                 .as_ref()
                 .and_then(|bar| bar.title.clone());
-            if let Some(title) = manager.read(cx).current_title() {
-                window_options.titlebar.get_or_insert_default().title = Some(title.into());
+            if let Some(title) = manager.read(cx).current_title(cx) {
+                window_options.titlebar.get_or_insert_default().title = Some(title);
             }
             match cx.open_window(window_options, |window, cx| {
                 cx.new(|cx| {
@@ -123,10 +175,10 @@ impl RoutedApplication {
                         cx.observe_in(&manager, window, move |_, manager, window, cx| {
                             let title = manager
                                 .read(cx)
-                                .current_title()
-                                .or(default_title.as_deref())
+                                .current_title(cx)
+                                .or_else(|| default_title.clone())
                                 .unwrap_or_default();
-                            window.set_window_title(title);
+                            window.set_window_title(&title);
                         });
                     PagesRoot {
                         manager,
@@ -160,7 +212,7 @@ pub fn router(window: &Window, cx: &App) -> Option<Entity<PageManager>> {
         return Some(root.read(cx).manager.clone());
     }
     cx.try_global::<WindowRouters>()?
-        .0
+        .routers
         .get(&window.window_handle().window_id())?
         .manager
         .upgrade()
@@ -170,13 +222,27 @@ pub trait PageLayout: Render {
     fn new(child: AnyView, cx: &mut Context<Self>) -> Self;
     fn set_child(&mut self, child: AnyView);
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement;
+
+    fn on_mount(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {}
 }
 
 pub trait Page: Render {
     fn new(cx: &mut Context<Self>) -> Self;
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement;
 
+    fn on_params(&mut self, _params: &RouteParams, _cx: &mut Context<Self>) {}
+
     fn on_navigate(&mut self, _data: NavigationData, _cx: &mut Context<Self>) {}
+
+    fn on_mount(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {}
+
+    fn before_leave(&mut self, _to: &str, _cx: &mut Context<Self>) -> GuardDecision {
+        GuardDecision::Allow
+    }
+
+    fn title(&self, _cx: &App) -> Option<SharedString> {
+        None
+    }
 
     fn options() -> PageOptions {
         PageOptions::default()
@@ -191,15 +257,44 @@ impl NavigationData {
     }
 }
 
-pub fn mount_page<P: Page>(data: Option<NavigationData>, cx: &mut App) -> AnyView {
-    cx.new(|cx| {
+pub(crate) type MountHook = Box<dyn FnOnce(&mut Window, &mut App)>;
+pub(crate) type BeforeLeaveCheck = Box<dyn Fn(&str, &mut App) -> GuardDecision>;
+pub(crate) type DynamicTitleFn = Box<dyn Fn(&App) -> Option<SharedString>>;
+pub(crate) type AsyncPageLoader = fn(RouteParams, &mut App) -> Task<Result<LoadedPageFactory, String>>;
+
+pub struct MountedPage {
+    pub(crate) view: AnyView,
+    pub(crate) on_mount: Option<MountHook>,
+    pub(crate) before_leave: BeforeLeaveCheck,
+    pub(crate) dynamic_title: DynamicTitleFn,
+}
+
+pub fn mount_page<P: Page>(
+    params: &RouteParams,
+    data: Option<NavigationData>,
+    cx: &mut App,
+) -> MountedPage {
+    let entity = cx.new(|cx| {
         let mut page = P::new(cx);
+        page.on_params(params, cx);
         if let Some(data) = data {
             page.on_navigate(data, cx);
         }
         page
-    })
-    .into()
+    });
+    let mount_entity = entity.clone();
+    let leave_entity = entity.clone();
+    let title_entity = entity.clone();
+    MountedPage {
+        view: entity.into(),
+        on_mount: Some(Box::new(move |window, cx| {
+            mount_entity.update(cx, |page, cx| page.on_mount(window, cx));
+        })),
+        before_leave: Box::new(move |to, cx| {
+            leave_entity.update(cx, |page, cx| page.before_leave(to, cx))
+        }),
+        dynamic_title: Box::new(move |cx| title_entity.read(cx).title(cx)),
+    }
 }
 
 pub fn mount_layout<L: PageLayout>(child: AnyView, cx: &mut App) -> MountedLayout {
@@ -208,22 +303,28 @@ pub fn mount_layout<L: PageLayout>(child: AnyView, cx: &mut App) -> MountedLayou
 
 pub mod prelude {
     pub use crate::{
-        ApplicationExt, NavigationData, Page, PageAnimation, PageLayout, PageOptions, PagesConfig,
-        include_pages, router,
+        ApplicationExt, AsyncPage, ErrorPage, GuardContext, GuardDecision, IntoRoutePath, Link,
+        NavigationData, NavigationEvent, Page, PageAnimation, PageError, PageLayout, PageOptions,
+        PagesConfig, RouteParams, include_pages, router,
     };
-    pub use gpui::{AnyView, Context, IntoElement, Window, div, prelude::*};
+    pub use gpui::{AnyView, App, Context, IntoElement, SharedString, Window, div, prelude::*};
 }
 
 type UpdateChild = Box<dyn Fn(AnyView, &mut App)>;
+type NotifyLayout = Box<dyn Fn(&mut App)>;
 
 pub struct MountedLayout {
     view: AnyView,
     update_child: UpdateChild,
+    notify: NotifyLayout,
+    on_mount: Option<MountHook>,
 }
 
 impl MountedLayout {
     pub fn new<L: PageLayout>(child: AnyView, cx: &mut App) -> Self {
         let entity = cx.new(|cx| L::new(child, cx));
+        let notify_entity = entity.clone();
+        let mount_entity = entity.clone();
         Self {
             view: entity.clone().into(),
             update_child: Box::new(move |child, cx| {
@@ -232,6 +333,14 @@ impl MountedLayout {
                     cx.notify();
                 });
             }),
+            notify: Box::new(move |cx| {
+                notify_entity.update(cx, |_, cx| {
+                    cx.notify();
+                });
+            }),
+            on_mount: Some(Box::new(move |window, cx| {
+                mount_entity.update(cx, |layout, cx| layout.on_mount(window, cx));
+            })),
         }
     }
 }
@@ -242,26 +351,116 @@ pub struct Layout {
     pub mount: fn(AnyView, &mut App) -> MountedLayout,
 }
 
+#[derive(Clone, Copy)]
+pub enum PageMount {
+    Sync(fn(&RouteParams, Option<NavigationData>, &mut App) -> MountedPage),
+    Async(AsyncPageLoader),
+}
+
 pub struct Route {
     pub path: &'static str,
-    pub mount: fn(Option<NavigationData>, &mut App) -> AnyView,
+    pub mount: PageMount,
     pub layouts: &'static [Layout],
     pub options: fn() -> PageOptions,
+    pub loading: Option<fn(&mut App) -> AnyView>,
+    pub error: Option<fn(PageError, &mut App) -> AnyView>,
 }
 
 impl Route {
-    fn active_layouts(&self, options: PageOptions) -> &'static [Layout] {
-        match self.layouts {
-            [root, nested @ ..] if options.omit_root_layout && root.is_root => nested,
-            layouts => layouts,
+    pub const fn sync(
+        path: &'static str,
+        mount: fn(&RouteParams, Option<NavigationData>, &mut App) -> MountedPage,
+        layouts: &'static [Layout],
+        options: fn() -> PageOptions,
+    ) -> Self {
+        Self {
+            path,
+            mount: PageMount::Sync(mount),
+            layouts,
+            options,
+            loading: None,
+            error: None,
         }
     }
 }
 
-#[derive(Debug)]
+pub struct NotFoundRoute {
+    pub prefix: &'static str,
+    pub mount: fn(&RouteParams, Option<NavigationData>, &mut App) -> MountedPage,
+    pub layouts: &'static [Layout],
+    pub options: fn() -> PageOptions,
+}
+
+#[derive(Clone, Copy)]
+pub struct PageRoutes {
+    pub routes: &'static [Route],
+    pub not_found: &'static [NotFoundRoute],
+}
+
+impl Deref for PageRoutes {
+    type Target = [Route];
+
+    fn deref(&self) -> &Self::Target {
+        self.routes
+    }
+}
+
+pub trait IntoRouteTable {
+    fn into_route_table(self) -> PageRoutes;
+}
+
+impl IntoRouteTable for &'static [Route] {
+    fn into_route_table(self) -> PageRoutes {
+        PageRoutes {
+            routes: self,
+            not_found: &[],
+        }
+    }
+}
+
+impl IntoRouteTable for PageRoutes {
+    fn into_route_table(self) -> PageRoutes {
+        self
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NavigationEvent {
+    WillNavigate {
+        from: SharedString,
+        to: SharedString,
+    },
+    Loading {
+        path: SharedString,
+    },
+    DidNavigate {
+        from: Option<SharedString>,
+        to: SharedString,
+    },
+    Blocked {
+        from: SharedString,
+        to: SharedString,
+        reason: Option<SharedString>,
+    },
+    Redirected {
+        from: SharedString,
+        to: SharedString,
+    },
+    NotFound {
+        path: SharedString,
+    },
+    LoadError {
+        path: SharedString,
+        message: SharedString,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NavigationError {
     Disabled,
     UnknownRoute(String),
+    RedirectLoop(String),
+    Blocked(Option<String>),
 }
 
 impl std::fmt::Display for NavigationError {
@@ -269,14 +468,83 @@ impl std::fmt::Display for NavigationError {
         match self {
             Self::Disabled => f.write_str("call Application::use_pages() before mounting pages"),
             Self::UnknownRoute(path) => write!(f, "unknown page route {path}"),
+            Self::RedirectLoop(path) => write!(f, "navigation redirect loop at {path}"),
+            Self::Blocked(Some(reason)) => write!(f, "navigation blocked: {reason}"),
+            Self::Blocked(None) => f.write_str("navigation blocked"),
         }
     }
 }
 
 impl std::error::Error for NavigationError {}
 
+#[derive(Clone, Copy)]
+enum HistoryMode {
+    Push,
+    Replace,
+    GoTo(usize),
+    Reload,
+}
+
+#[derive(Clone, Copy)]
+enum ResolvedTarget {
+    Matched(&'static Route),
+    NotFound(&'static NotFoundRoute),
+}
+
+impl ResolvedTarget {
+    fn options(self) -> PageOptions {
+        match self {
+            Self::Matched(route) => (route.options)(),
+            Self::NotFound(route) => (route.options)(),
+        }
+    }
+
+    fn active_layouts(self, options: PageOptions) -> &'static [Layout] {
+        let layouts = match self {
+            Self::Matched(route) => route.layouts,
+            Self::NotFound(route) => route.layouts,
+        };
+        match layouts {
+            [root, nested @ ..] if options.omit_root_layout && root.is_root => nested,
+            layouts => layouts,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct RouteMatch {
+    target: ResolvedTarget,
+    location: ParsedLocation,
+    params: RouteParams,
+}
+
+impl RouteMatch {
+    fn matches_location(&self, other: &Self) -> bool {
+        self.location == other.location
+    }
+
+    fn raw_location(&self) -> String {
+        let mut url = self.location.path.to_string();
+        if let Some(query) = &self.location.query {
+            url.push('?');
+            url.push_str(query);
+        }
+        if let Some(fragment) = &self.location.fragment {
+            url.push('#');
+            url.push_str(fragment);
+        }
+        url
+    }
+}
+
+struct PendingInitialLoad {
+    resolved: RouteMatch,
+    loader: AsyncPageLoader,
+    seq: u64,
+}
+
 pub struct PageManager {
-    routes: &'static [Route],
+    table: PageRoutes,
     active: RouteMatch,
     active_layouts: &'static [Layout],
     layouts: Vec<MountedLayout>,
@@ -284,14 +552,27 @@ pub struct PageManager {
     page: AnyView,
     config: PagesConfig,
     transition: Option<Entity<Transition>>,
+    transition_id: u64,
+    transition_depth: usize,
     history: Vec<RouteMatch>,
     history_index: usize,
+    navigation_seq: u64,
+    pending_task: Option<Task<()>>,
+    loading_timer_task: Option<Task<()>>,
+    pending_initial_load: Option<PendingInitialLoad>,
+    is_loading: bool,
+    before_leave_check: Option<BeforeLeaveCheck>,
+    dynamic_title: Option<DynamicTitleFn>,
+    custom_title: Option<SharedString>,
+    pending_mounts: Vec<MountHook>,
 }
+
+impl EventEmitter<NavigationEvent> for PageManager {}
 
 impl PageManager {
     pub fn new(
-        routes: &'static [Route],
-        path: &str,
+        routes: impl IntoRouteTable,
+        path: impl IntoRoutePath,
         cx: &mut App,
     ) -> Result<Self, NavigationError> {
         Self::with_config(routes, path, PagesConfig::default(), cx)
@@ -302,8 +583,8 @@ impl PageManager {
     }
 
     pub fn mount(
-        routes: &'static [Route],
-        path: &str,
+        routes: impl IntoRouteTable,
+        path: impl IntoRoutePath,
         window: &mut Window,
         cx: &mut App,
     ) -> Result<Entity<Self>, NavigationError> {
@@ -311,41 +592,104 @@ impl PageManager {
     }
 
     pub fn mount_with_config(
-        routes: &'static [Route],
-        path: &str,
+        routes: impl IntoRouteTable,
+        path: impl IntoRoutePath,
         config: PagesConfig,
         window: &mut Window,
         cx: &mut App,
     ) -> Result<Entity<Self>, NavigationError> {
         let manager = Self::with_config(routes, path, config, cx)?;
         let entity = cx.new(|_| manager);
+        Self::bind_initial_transition(&entity, cx);
+        entity.update(cx, |manager, cx| manager.start_initial_load(cx));
         Self::attach(&entity, window, cx);
         Ok(entity)
     }
 
     pub fn with_config(
-        routes: &'static [Route],
-        path: &str,
+        routes: impl IntoRouteTable,
+        path: impl IntoRoutePath,
         config: PagesConfig,
         cx: &mut App,
     ) -> Result<Self, NavigationError> {
         if cx.try_global::<PagesEnabled>().is_none() {
             return Err(NavigationError::Disabled);
         }
-        let active = find_route(routes, path)?;
-        let options = (active.route.options)();
-        let active_layouts = active.route.active_layouts(options);
-        let page = (active.route.mount)(None, cx);
-        let transition = (!cx.reduce_motion())
-            .then(|| options.effect(config, true))
+        let table = routes.into_route_table();
+        let target_path = path.to_route_path();
+        let active = resolve_route(table, target_path.as_ref())?;
+        let options = active.target.options();
+        let active_layouts = active.target.active_layouts(options);
+        let mut pending_mounts = Vec::new();
+        let mut pending_initial_load = None;
+        let mut is_loading = false;
+        let mut before_leave_check = None;
+        let mut dynamic_title = None;
+
+        let page = match active.target {
+            ResolvedTarget::Matched(route) => match route.mount {
+                PageMount::Sync(mount_fn) => {
+                    let mut mounted = mount_fn(&active.params, None, cx);
+                    if let Some(on_mount) = mounted.on_mount.take() {
+                        pending_mounts.push(on_mount);
+                    }
+                    before_leave_check = Some(mounted.before_leave);
+                    dynamic_title = Some(mounted.dynamic_title);
+                    mounted.view
+                }
+                PageMount::Async(loader_fn) => {
+                    is_loading = true;
+                    pending_initial_load = Some(PendingInitialLoad {
+                        resolved: active.clone(),
+                        loader: loader_fn,
+                        seq: 1,
+                    });
+                    if config.loading_delay.is_zero()
+                        && let Some(mount_loading) = route.loading
+                    {
+                        mount_loading(cx)
+                    } else {
+                        cx.new(|_| Empty).into()
+                    }
+                }
+            },
+            ResolvedTarget::NotFound(not_found) => {
+                let mut mounted = (not_found.mount)(&active.params, None, cx);
+                if let Some(on_mount) = mounted.on_mount.take() {
+                    pending_mounts.push(on_mount);
+                }
+                before_leave_check = Some(mounted.before_leave);
+                dynamic_title = Some(mounted.dynamic_title);
+                mounted.view
+            }
+        };
+
+        let transition_id = 1;
+        let transition = (!is_loading && !cx.reduce_motion())
+            .then(|| options.effect(&config, true))
             .flatten()
-            .map(|effect| Transition::mount(page.clone(), Some(effect), None, cx));
+            .map(|effect| {
+                Transition::mount(
+                    page.clone(),
+                    Some(effect),
+                    None,
+                    NavigationDirection::Forward,
+                    Box::new(|_| {}),
+                    cx,
+                )
+            });
         let content = transition
             .clone()
             .map_or_else(|| page.clone(), AnyView::from);
-        let (view, layouts) = mount_layouts(active_layouts, content, cx);
+        let (view, mut layouts) = mount_layouts(active_layouts, content, cx);
+        let mut layout_mounts: Vec<_> = layouts
+            .iter_mut()
+            .filter_map(|layout| layout.on_mount.take())
+            .collect();
+        layout_mounts.extend(pending_mounts);
+
         Ok(Self {
-            routes,
+            table,
             active: active.clone(),
             active_layouts,
             layouts,
@@ -353,85 +697,244 @@ impl PageManager {
             page,
             config,
             transition,
+            transition_id,
+            transition_depth: 0,
             history: vec![active],
             history_index: 0,
+            navigation_seq: 1,
+            pending_task: None,
+            loading_timer_task: None,
+            pending_initial_load,
+            is_loading,
+            before_leave_check,
+            dynamic_title,
+            custom_title: None,
+            pending_mounts: layout_mounts,
         })
     }
 
-    pub fn navigate(&mut self, path: &str, cx: &mut Context<Self>) -> Result<(), NavigationError> {
-        self.navigate_to(path, None, cx)
+    fn bind_initial_transition(entity: &Entity<Self>, cx: &mut App) {
+        let Some(transition) = entity.read(cx).transition.clone() else {
+            return;
+        };
+        let seq = entity.read(cx).transition_id;
+        let weak = entity.downgrade();
+        transition.update(cx, |transition, _| {
+            transition.set_on_complete(Box::new(move |cx| {
+                let _ = weak.update(cx, |manager, cx| {
+                    manager.complete_transition(seq, cx);
+                });
+            }));
+        });
+    }
+
+    pub fn start_initial_load(&mut self, cx: &mut Context<Self>) {
+        let Some(pending) = self.pending_initial_load.take() else {
+            return;
+        };
+        self.spawn_async_pipeline(
+            pending.resolved,
+            Vec::new(),
+            0,
+            0,
+            pending.seq,
+            None,
+            HistoryMode::Reload,
+            NavigationDirection::Forward,
+            None,
+            Some(pending.loader),
+            cx,
+        );
+    }
+
+    fn complete_transition(&mut self, seq: u64, cx: &mut Context<Self>) {
+        if self.transition_id != seq || self.transition.take().is_none() {
+            return;
+        }
+        let plain = self
+            .layouts
+            .get(self.transition_depth)
+            .map_or_else(|| self.page.clone(), |layout| layout.view.clone());
+        if let Some(depth) = self.transition_depth.checked_sub(1)
+            && let Some(parent_layout) = self.layouts.get(depth)
+        {
+            (parent_layout.update_child)(plain, cx);
+        } else {
+            self.view = plain;
+        }
+        cx.notify();
+    }
+
+    pub fn navigate(
+        &mut self,
+        path: impl IntoRoutePath,
+        cx: &mut Context<Self>,
+    ) -> Result<(), NavigationError> {
+        let target = path.to_route_path();
+        self.start_navigation(
+            target.as_ref(),
+            None,
+            HistoryMode::Push,
+            NavigationDirection::Forward,
+            false,
+            cx,
+        )
+    }
+
+    pub fn force_navigate(
+        &mut self,
+        path: impl IntoRoutePath,
+        cx: &mut Context<Self>,
+    ) -> Result<(), NavigationError> {
+        let target = path.to_route_path();
+        self.start_navigation(
+            target.as_ref(),
+            None,
+            HistoryMode::Push,
+            NavigationDirection::Forward,
+            true,
+            cx,
+        )
     }
 
     pub fn navigate_with<T: 'static>(
         &mut self,
-        path: &str,
+        path: impl IntoRoutePath,
         data: T,
         cx: &mut Context<Self>,
     ) -> Result<(), NavigationError> {
-        self.navigate_to(path, Some(NavigationData(Box::new(data))), cx)
+        let target = path.to_route_path();
+        self.start_navigation(
+            target.as_ref(),
+            Some(NavigationData(Box::new(data))),
+            HistoryMode::Push,
+            NavigationDirection::Forward,
+            false,
+            cx,
+        )
     }
 
-    fn navigate_to(
+    pub fn replace(
         &mut self,
-        path: &str,
-        data: Option<NavigationData>,
+        path: impl IntoRoutePath,
         cx: &mut Context<Self>,
     ) -> Result<(), NavigationError> {
-        let route = find_route(self.routes, path)?;
-        if self.active.matches_location(&route) {
-            if data.is_some() {
-                self.activate(self.active.clone(), data, cx);
-            }
-            return Ok(());
-        }
-        self.history.truncate(self.history_index + 1);
-        self.history.push(route.clone());
-        self.history_index += 1;
-        self.activate(route, data, cx);
-        Ok(())
+        let target = path.to_route_path();
+        self.start_navigation(
+            target.as_ref(),
+            None,
+            HistoryMode::Replace,
+            NavigationDirection::Forward,
+            false,
+            cx,
+        )
     }
 
-    pub fn replace(&mut self, path: &str, cx: &mut Context<Self>) -> Result<(), NavigationError> {
-        let route = find_route(self.routes, path)?;
-        if self.active.matches_location(&route) {
-            return Ok(());
-        }
-        self.history[self.history_index] = route.clone();
-        self.activate(route, None, cx);
-        Ok(())
+    pub fn replace_with<T: 'static>(
+        &mut self,
+        path: impl IntoRoutePath,
+        data: T,
+        cx: &mut Context<Self>,
+    ) -> Result<(), NavigationError> {
+        let target = path.to_route_path();
+        self.start_navigation(
+            target.as_ref(),
+            Some(NavigationData(Box::new(data))),
+            HistoryMode::Replace,
+            NavigationDirection::Forward,
+            false,
+            cx,
+        )
+    }
+
+    pub fn reload(&mut self, cx: &mut Context<Self>) {
+        let current = self.active.raw_location();
+        let _ = self.start_navigation(
+            &current,
+            None,
+            HistoryMode::Reload,
+            NavigationDirection::Forward,
+            false,
+            cx,
+        );
     }
 
     pub fn current_path(&self) -> &str {
-        &self.active.path
+        &self.active.location.path
+    }
+
+    pub fn params(&self) -> &RouteParams {
+        &self.active.params
     }
 
     pub fn query_string(&self) -> Option<&str> {
-        self.active.query.as_deref()
+        self.active.params.query_string()
     }
 
-    pub fn query(&self, name: &str) -> Option<&str> {
-        self.active
-            .query
-            .as_deref()?
-            .split('&')
-            .filter(|pair| !pair.is_empty())
-            .find_map(|pair| {
-                let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
-                (key == name).then_some(value)
-            })
+    pub fn query(&self, name: &str) -> Option<Cow<'_, str>> {
+        self.active.params.query(name)
+    }
+
+    pub fn query_all<'a>(&'a self, name: &'a str) -> impl Iterator<Item = Cow<'a, str>> + 'a {
+        self.active.params.query_all(name)
     }
 
     pub fn param(&self, name: &str) -> Option<&str> {
-        self.active
-            .route
-            .path
-            .split('/')
-            .zip(self.active.path.split('/'))
-            .find_map(|(segment, value)| (segment.strip_prefix(':') == Some(name)).then_some(value))
+        self.active.params.get(name)
     }
 
-    pub fn current_title(&self) -> Option<&'static str> {
-        (self.active.route.options)().title
+    pub fn fragment(&self) -> Option<&str> {
+        self.active.params.fragment()
+    }
+
+    pub fn is_loading(&self) -> bool {
+        self.is_loading
+    }
+
+    pub fn is_exact_active(&self, target: impl IntoRoutePath) -> bool {
+        let raw = target.to_route_path();
+        let Some(parsed) = parse_location(raw.as_ref()) else {
+            return false;
+        };
+        self.active.location.path == parsed.path
+    }
+
+    pub fn is_active(&self, target: impl IntoRoutePath) -> bool {
+        let raw = target.to_route_path();
+        let Some(parsed) = parse_location(raw.as_ref()) else {
+            return false;
+        };
+        let active = self.active.location.path.as_ref();
+        let prefix = parsed.path.as_ref();
+        if prefix == "/" {
+            return active == "/";
+        }
+        active == prefix
+            || active
+                .strip_prefix(prefix)
+                .is_some_and(|rest| rest.starts_with('/'))
+    }
+
+    pub fn set_title(&mut self, title: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.custom_title = Some(title.into());
+        cx.notify();
+    }
+
+    pub fn clear_title(&mut self, cx: &mut Context<Self>) {
+        if self.custom_title.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    pub fn current_title(&self, cx: &App) -> Option<SharedString> {
+        self.custom_title
+            .clone()
+            .or_else(|| {
+                self.dynamic_title
+                    .as_ref()
+                    .and_then(|title_fn| title_fn(cx))
+            })
+            .or_else(|| self.active.target.options().title.map(SharedString::from))
     }
 
     pub fn can_back(&self) -> bool {
@@ -445,26 +948,499 @@ impl PageManager {
     pub fn back(&mut self, cx: &mut Context<Self>) -> bool {
         self.history_index
             .checked_sub(1)
-            .is_some_and(|index| self.go_to(index, cx))
+            .is_some_and(|index| self.go_to(index, NavigationDirection::Back, cx))
     }
 
     pub fn forward(&mut self, cx: &mut Context<Self>) -> bool {
-        self.go_to(self.history_index + 1, cx)
+        self.go_to(self.history_index + 1, NavigationDirection::Forward, cx)
     }
 
-    fn go_to(&mut self, index: usize, cx: &mut Context<Self>) -> bool {
-        let Some(route) = self.history.get(index).cloned() else {
+    fn go_to(
+        &mut self,
+        index: usize,
+        direction: NavigationDirection,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(entry) = self.history.get(index) else {
             return false;
         };
-        self.history_index = index;
-        self.activate(route, None, cx);
-        true
+        let raw = entry.raw_location();
+        self.start_navigation(&raw, None, HistoryMode::GoTo(index), direction, false, cx)
+            .is_ok()
     }
 
-    fn activate(&mut self, next: RouteMatch, data: Option<NavigationData>, cx: &mut Context<Self>) {
-        let route = next.route;
-        let options = (route.options)();
-        let next_layouts = route.active_layouts(options);
+    fn start_navigation(
+        &mut self,
+        raw_target: &str,
+        data: Option<NavigationData>,
+        mode: HistoryMode,
+        direction: NavigationDirection,
+        bypass_leave: bool,
+        cx: &mut Context<Self>,
+    ) -> Result<(), NavigationError> {
+        let from_path = self.active.location.path.clone();
+        let mut target_str = raw_target.to_owned();
+        let mut redirects = 0usize;
+
+        if !bypass_leave && let Some(check) = &self.before_leave_check {
+            match check(&target_str, cx) {
+                GuardDecision::Allow => {}
+                GuardDecision::Cancel(reason) => {
+                    cx.emit(NavigationEvent::Blocked {
+                        from: from_path,
+                        to: SharedString::from(target_str),
+                        reason: reason.clone(),
+                    });
+                    return Err(NavigationError::Blocked(
+                        reason.map(|text| text.to_string()),
+                    ));
+                }
+                GuardDecision::Redirect(next) => {
+                    redirects += 1;
+                    if redirects > self.config.max_redirects {
+                        cx.emit(NavigationEvent::Blocked {
+                            from: from_path,
+                            to: next.clone(),
+                            reason: Some(SharedString::from("redirect loop")),
+                        });
+                        return Err(NavigationError::RedirectLoop(next.to_string()));
+                    }
+                    cx.emit(NavigationEvent::Redirected {
+                        from: SharedString::from(target_str),
+                        to: next.clone(),
+                    });
+                    target_str = next.to_string();
+                }
+            }
+        }
+
+        let mut mode = mode;
+        let mut resolved = resolve_route(self.table, &target_str)?;
+        if matches!(mode, HistoryMode::Push | HistoryMode::Replace)
+            && !self.is_loading
+            && self.active.matches_location(&resolved)
+        {
+            if data.is_none() {
+                return Ok(());
+            }
+            mode = HistoryMode::Replace;
+        }
+
+        cx.emit(NavigationEvent::WillNavigate {
+            from: from_path.clone(),
+            to: resolved.location.path.clone(),
+        });
+
+        self.navigation_seq += 1;
+        let seq = self.navigation_seq;
+        self.pending_task = None;
+        self.loading_timer_task = None;
+        self.is_loading = false;
+        self.pending_initial_load = None;
+
+        let guards = self.config.guards.clone();
+        let mut guard_idx = 0usize;
+        while guard_idx < guards.len() {
+            match &guards[guard_idx] {
+                NavigationGuard::Sync(guard_fn) => {
+                    let ctx = GuardContext {
+                        from: Some(from_path.clone()),
+                        to: resolved.location.path.clone(),
+                        params: resolved.params.clone(),
+                    };
+                    match guard_fn(&ctx, cx) {
+                        GuardDecision::Allow => {
+                            guard_idx += 1;
+                        }
+                        GuardDecision::Cancel(reason) => {
+                            cx.emit(NavigationEvent::Blocked {
+                                from: from_path,
+                                to: resolved.location.path,
+                                reason: reason.clone(),
+                            });
+                            return Err(NavigationError::Blocked(
+                                reason.map(|text| text.to_string()),
+                            ));
+                        }
+                        GuardDecision::Redirect(next) => {
+                            redirects += 1;
+                            if redirects > self.config.max_redirects {
+                                cx.emit(NavigationEvent::Blocked {
+                                    from: from_path,
+                                    to: next.clone(),
+                                    reason: Some(SharedString::from("redirect loop")),
+                                });
+                                return Err(NavigationError::RedirectLoop(next.to_string()));
+                            }
+                            cx.emit(NavigationEvent::Redirected {
+                                from: resolved.location.path.clone(),
+                                to: next.clone(),
+                            });
+                            resolved = resolve_route(self.table, next.as_ref())?;
+                            guard_idx = 0;
+                        }
+                    }
+                }
+                NavigationGuard::Async(_) => {
+                    self.spawn_async_pipeline(
+                        resolved,
+                        guards,
+                        guard_idx,
+                        redirects,
+                        seq,
+                        data,
+                        mode,
+                        direction,
+                        Some(from_path),
+                        None,
+                        cx,
+                    );
+                    return Ok(());
+                }
+            }
+        }
+
+        match resolved.target {
+            ResolvedTarget::Matched(route) => match route.mount {
+                PageMount::Sync(mount_fn) => {
+                    let mounted = mount_fn(&resolved.params, data, cx);
+                    self.commit_navigation(resolved, mounted, mode, direction, false, cx);
+                }
+                PageMount::Async(loader_fn) => {
+                    self.spawn_async_pipeline(
+                        resolved,
+                        Vec::new(),
+                        0,
+                        redirects,
+                        seq,
+                        data,
+                        mode,
+                        direction,
+                        Some(from_path),
+                        Some(loader_fn),
+                        cx,
+                    );
+                }
+            },
+            ResolvedTarget::NotFound(not_found) => {
+                let mounted = (not_found.mount)(&resolved.params, data, cx);
+                self.commit_navigation(resolved, mounted, mode, direction, true, cx);
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_async_pipeline(
+        &mut self,
+        mut resolved: RouteMatch,
+        guards: Vec<NavigationGuard>,
+        mut guard_idx: usize,
+        mut redirects: usize,
+        seq: u64,
+        data: Option<NavigationData>,
+        mode: HistoryMode,
+        direction: NavigationDirection,
+        from_path: Option<SharedString>,
+        preselected_loader: Option<AsyncPageLoader>,
+        cx: &mut Context<Self>,
+    ) {
+        let table = self.table;
+        let max_redirects = self.config.max_redirects;
+        let task = cx.spawn(async move |manager, cx| {
+            if preselected_loader.is_none() {
+                while guard_idx < guards.len() {
+                    if !manager
+                        .read_with(cx, |this, _| this.navigation_seq == seq)
+                        .unwrap_or(false)
+                    {
+                        return;
+                    }
+                    let ctx = GuardContext {
+                        from: from_path.clone(),
+                        to: resolved.location.path.clone(),
+                        params: resolved.params.clone(),
+                    };
+                    let decision = match &guards[guard_idx] {
+                        NavigationGuard::Sync(guard_fn) => {
+                            let guard_fn = guard_fn.clone();
+                            cx.update(|cx| guard_fn(&ctx, cx))
+                        }
+                        NavigationGuard::Async(guard_fn) => {
+                            let task = guard_fn(ctx, cx.clone());
+                            task.await
+                        }
+                    };
+                    if !manager
+                        .read_with(cx, |this, _| this.navigation_seq == seq)
+                        .unwrap_or(false)
+                    {
+                        return;
+                    }
+                    match decision {
+                        GuardDecision::Allow => {
+                            guard_idx += 1;
+                        }
+                        GuardDecision::Cancel(reason) => {
+                            let _ = manager.update(cx, |this, cx| {
+                                if this.navigation_seq != seq {
+                                    return;
+                                }
+                                cx.emit(NavigationEvent::Blocked {
+                                    from: from_path
+                                        .clone()
+                                        .unwrap_or_else(|| this.active.location.path.clone()),
+                                    to: resolved.location.path.clone(),
+                                    reason,
+                                });
+                            });
+                            return;
+                        }
+                        GuardDecision::Redirect(next) => {
+                            redirects += 1;
+                            if redirects > max_redirects {
+                                let _ = manager.update(cx, |this, cx| {
+                                    if this.navigation_seq != seq {
+                                        return;
+                                    }
+                                    cx.emit(NavigationEvent::Blocked {
+                                        from: from_path
+                                            .clone()
+                                            .unwrap_or_else(|| this.active.location.path.clone()),
+                                        to: next.clone(),
+                                        reason: Some(SharedString::from("redirect loop")),
+                                    });
+                                });
+                                return;
+                            }
+                            let _ = manager.update(cx, |this, cx| {
+                                if this.navigation_seq == seq {
+                                    cx.emit(NavigationEvent::Redirected {
+                                        from: resolved.location.path.clone(),
+                                        to: next.clone(),
+                                    });
+                                }
+                            });
+                            match resolve_route(table, next.as_ref()) {
+                                Ok(next_resolved) => {
+                                    resolved = next_resolved;
+                                    guard_idx = 0;
+                                }
+                                Err(_) => return,
+                            }
+                        }
+                    }
+                }
+            }
+
+            let loader_opt = preselected_loader.or(match resolved.target {
+                ResolvedTarget::Matched(route) => match route.mount {
+                    PageMount::Async(loader_fn) => Some(loader_fn),
+                    PageMount::Sync(_) => None,
+                },
+                ResolvedTarget::NotFound(_) => None,
+            });
+
+            if let Some(loader_fn) = loader_opt {
+                let Ok(()) = manager.update(cx, |this, cx| {
+                    this.begin_loading(&resolved, seq, cx);
+                }) else {
+                    return;
+                };
+                let load_task = cx.update(|cx| loader_fn(resolved.params.clone(), cx));
+                let result = load_task.await;
+                let _ = manager.update(cx, |this, cx| {
+                    if this.navigation_seq != seq {
+                        return;
+                    }
+                    this.is_loading = false;
+                    this.loading_timer_task = None;
+                    match result {
+                        Ok(factory) => {
+                            let mounted = factory(&resolved.params, data, cx);
+                            this.commit_navigation(resolved, mounted, mode, direction, false, cx);
+                        }
+                        Err(message) => {
+                            this.handle_load_error(resolved, message, mode, direction, cx);
+                        }
+                    }
+                });
+            } else {
+                let _ = manager.update(cx, |this, cx| {
+                    if this.navigation_seq != seq {
+                        return;
+                    }
+                    match resolved.target {
+                        ResolvedTarget::Matched(route) => {
+                            if let PageMount::Sync(mount_fn) = route.mount {
+                                let mounted = mount_fn(&resolved.params, data, cx);
+                                this.commit_navigation(
+                                    resolved, mounted, mode, direction, false, cx,
+                                );
+                            }
+                        }
+                        ResolvedTarget::NotFound(not_found) => {
+                            let mounted = (not_found.mount)(&resolved.params, data, cx);
+                            this.commit_navigation(resolved, mounted, mode, direction, true, cx);
+                        }
+                    }
+                });
+            }
+        });
+        self.pending_task = Some(task);
+    }
+
+    fn begin_loading(&mut self, resolved: &RouteMatch, seq: u64, cx: &mut Context<Self>) {
+        if self.navigation_seq != seq {
+            return;
+        }
+        self.is_loading = true;
+        cx.emit(NavigationEvent::Loading {
+            path: resolved.location.path.clone(),
+        });
+        let ResolvedTarget::Matched(route) = resolved.target else {
+            cx.notify();
+            return;
+        };
+        let Some(mount_loading) = route.loading else {
+            cx.notify();
+            return;
+        };
+        let options = resolved.target.options();
+        let next_layouts = resolved.target.active_layouts(options);
+        if self.config.loading_delay.is_zero() {
+            self.mount_loading_slot(next_layouts, mount_loading, cx);
+        } else {
+            let delay = self.config.loading_delay;
+            let timer = cx.background_executor().timer(delay);
+            self.loading_timer_task = Some(cx.spawn(async move |manager, cx| {
+                timer.await;
+                let _ = manager.update(cx, |this, cx| {
+                    if this.navigation_seq == seq && this.is_loading {
+                        this.mount_loading_slot(next_layouts, mount_loading, cx);
+                    }
+                });
+            }));
+            cx.notify();
+        }
+    }
+
+    fn mount_loading_slot(
+        &mut self,
+        next_layouts: &'static [Layout],
+        mount_loading: fn(&mut App) -> AnyView,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(transition) = self.transition.take() {
+            transition.update(cx, Transition::finish);
+        }
+        let shared = self
+            .active_layouts
+            .iter()
+            .zip(next_layouts)
+            .take_while(|(old, new)| old.id == new.id)
+            .count();
+        self.layouts.truncate(shared);
+        self.active_layouts = &next_layouts[..shared];
+        let loading_view = mount_loading(cx);
+        if let Some(layout) = self.layouts.last() {
+            (layout.update_child)(loading_view.clone(), cx);
+        } else {
+            self.view = loading_view.clone();
+        }
+        for layout in &self.layouts[..shared] {
+            (layout.notify)(cx);
+        }
+        self.page = loading_view;
+        self.before_leave_check = None;
+        self.dynamic_title = None;
+        cx.notify();
+    }
+
+    fn handle_load_error(
+        &mut self,
+        resolved: RouteMatch,
+        message: String,
+        mode: HistoryMode,
+        direction: NavigationDirection,
+        cx: &mut Context<Self>,
+    ) {
+        let path = resolved.location.path.clone();
+        let msg_shared = SharedString::from(message);
+        cx.emit(NavigationEvent::LoadError {
+            path: path.clone(),
+            message: msg_shared.clone(),
+        });
+        if let ResolvedTarget::Matched(route) = resolved.target
+            && let Some(mount_error) = route.error
+        {
+            let error_view = mount_error(
+                PageError {
+                    path,
+                    message: msg_shared,
+                },
+                cx,
+            );
+            let mounted = MountedPage {
+                view: error_view,
+                on_mount: None,
+                before_leave: Box::new(|_, _| GuardDecision::Allow),
+                dynamic_title: Box::new(|_| None),
+            };
+            self.commit_navigation(resolved, mounted, mode, direction, false, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    fn commit_navigation(
+        &mut self,
+        next: RouteMatch,
+        mounted: MountedPage,
+        mode: HistoryMode,
+        direction: NavigationDirection,
+        is_not_found: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let from_path = self.active.location.path.clone();
+        match mode {
+            HistoryMode::Push => {
+                self.history.truncate(self.history_index + 1);
+                self.history.push(next.clone());
+                self.history_index += 1;
+            }
+            HistoryMode::Replace => {
+                self.history[self.history_index] = next.clone();
+            }
+            HistoryMode::GoTo(index) => {
+                self.history_index = index;
+            }
+            HistoryMode::Reload => {
+                self.history[self.history_index] = next.clone();
+            }
+        }
+        self.activate_mounted(next, mounted, direction, cx);
+        if is_not_found {
+            cx.emit(NavigationEvent::NotFound {
+                path: self.active.location.path.clone(),
+            });
+        }
+        cx.emit(NavigationEvent::DidNavigate {
+            from: Some(from_path),
+            to: self.active.location.path.clone(),
+        });
+    }
+
+    fn activate_mounted(
+        &mut self,
+        next: RouteMatch,
+        mut mounted: MountedPage,
+        direction: NavigationDirection,
+        cx: &mut Context<Self>,
+    ) {
+        let options = next.target.options();
+        let previous_options = self.active.target.options();
+        let next_layouts = next.target.active_layouts(options);
         let shared = self
             .active_layouts
             .iter()
@@ -479,14 +1455,43 @@ impl PageManager {
             .get(shared)
             .map_or_else(|| self.page.clone(), |layout| layout.view.clone());
         self.layouts.truncate(shared);
-        let page = (route.mount)(data, cx);
-        let (mut view, layouts) = mount_layouts(&next_layouts[shared..], page.clone(), cx);
+        self.active = next;
+        self.active_layouts = next_layouts;
+        self.custom_title = None;
+        self.before_leave_check = Some(mounted.before_leave);
+        self.dynamic_title = Some(mounted.dynamic_title);
+
+        let page = mounted.view;
+        let (mut view, mut layouts) = mount_layouts(&next_layouts[shared..], page.clone(), cx);
+        for layout in &mut layouts {
+            if let Some(on_mount) = layout.on_mount.take() {
+                self.pending_mounts.push(on_mount);
+            }
+        }
+        if let Some(on_mount) = mounted.on_mount.take() {
+            self.pending_mounts.push(on_mount);
+        }
+
         if !cx.reduce_motion() {
-            let opening = options.effect(self.config, true);
-            let closing = (self.active.route.options)().effect(self.config, false);
+            let opening = options.effect(&self.config, true);
+            let closing = previous_options.effect(&self.config, false);
             if opening.is_some() || closing.is_some() {
-                let transition =
-                    Transition::mount(view, opening, closing.map(|effect| (outgoing, effect)), cx);
+                self.transition_id += 1;
+                self.transition_depth = shared;
+                let seq = self.transition_id;
+                let weak = cx.entity().downgrade();
+                let transition = Transition::mount(
+                    view,
+                    opening,
+                    closing.map(|effect| (outgoing, effect)),
+                    direction,
+                    Box::new(move |cx| {
+                        let _ = weak.update(cx, |manager, cx| {
+                            manager.complete_transition(seq, cx);
+                        });
+                    }),
+                    cx,
+                );
                 view = transition.clone().into();
                 self.transition = Some(transition);
             }
@@ -496,58 +1501,88 @@ impl PageManager {
         } else {
             self.view = view;
         }
+        for layout in &self.layouts[..shared] {
+            (layout.notify)(cx);
+        }
         self.layouts.extend(layouts);
-        self.active = next;
-        self.active_layouts = next_layouts;
         self.page = page;
         cx.notify();
     }
 }
 
 impl Render for PageManager {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.pending_initial_load.is_some() {
+            self.start_initial_load(cx);
+        }
+        if self
+            .transition
+            .as_ref()
+            .is_some_and(|transition| transition.read(cx).is_finished())
+        {
+            self.complete_transition(self.transition_id, cx);
+        }
+        if !self.pending_mounts.is_empty() {
+            let mounts = std::mem::take(&mut self.pending_mounts);
+            for mount in mounts {
+                mount(window, cx);
+            }
+        }
         div().size_full().child(self.view.clone())
     }
 }
 
-#[derive(Clone)]
-struct RouteMatch {
-    route: &'static Route,
-    path: Rc<str>,
-    query: Option<Rc<str>>,
-}
-
-impl RouteMatch {
-    fn matches_location(&self, other: &Self) -> bool {
-        self.path == other.path && self.query == other.query
-    }
-}
-
-fn find_route(routes: &'static [Route], raw_path: &str) -> Result<RouteMatch, NavigationError> {
-    if raw_path.contains('#') {
+fn resolve_route(table: PageRoutes, raw_path: &str) -> Result<RouteMatch, NavigationError> {
+    let Some(location) = parse_location(raw_path) else {
         return Err(NavigationError::UnknownRoute(raw_path.to_owned()));
-    }
-    let (path, query) = match raw_path.split_once('?') {
-        Some((path, query)) => (path, (!query.is_empty()).then(|| Rc::from(query))),
-        None => (raw_path, None),
     };
-    if !path.starts_with('/') || path.contains("//") || path.len() > 1 && path.ends_with('/') {
-        return Err(NavigationError::UnknownRoute(raw_path.to_owned()));
-    }
-    routes
+    if let Some(route) = table
+        .routes
         .iter()
-        .filter(|route| matches_route(route.path, path))
+        .filter(|route| matches_route(route.path, location.path.as_ref()))
+        .max_by(|left, right| route_specificity(left.path).cmp(route_specificity(right.path)))
+    {
+        let params = RouteParams::new(route.path, &location);
+        return Ok(RouteMatch {
+            target: ResolvedTarget::Matched(route),
+            location,
+            params,
+        });
+    }
+
+    if let Some(not_found) = table
+        .not_found
+        .iter()
+        .filter(|candidate| matches_prefix(candidate.prefix, location.path.as_ref()))
         .max_by(|left, right| {
-            let specificity =
-                |pattern: &'static str| pattern.split('/').map(|segment| !segment.starts_with(':'));
-            specificity(left.path).cmp(specificity(right.path))
+            prefix_specificity(left.prefix).cmp(&prefix_specificity(right.prefix))
         })
-        .map(|route| RouteMatch {
-            route,
-            path: Rc::from(path),
-            query,
-        })
-        .ok_or_else(|| NavigationError::UnknownRoute(raw_path.to_owned()))
+    {
+        let params = RouteParams::empty(&location);
+        return Ok(RouteMatch {
+            target: ResolvedTarget::NotFound(not_found),
+            location,
+            params,
+        });
+    }
+
+    Err(NavigationError::UnknownRoute(raw_path.to_owned()))
+}
+
+fn route_specificity(pattern: &'static str) -> impl Iterator<Item = bool> {
+    pattern.split('/').map(|segment| !segment.starts_with(':'))
+}
+
+fn prefix_specificity(prefix: &'static str) -> (usize, Vec<bool>) {
+    if prefix == "/" {
+        return (0, Vec::new());
+    }
+    let flags: Vec<bool> = prefix
+        .trim_start_matches('/')
+        .split('/')
+        .map(|segment| !segment.starts_with(':'))
+        .collect();
+    (flags.len(), flags)
 }
 
 fn matches_route(pattern: &str, path: &str) -> bool {
@@ -561,6 +1596,27 @@ fn matches_route(pattern: &str, path: &str) -> bool {
             }
         })
     }) && segments.next().is_none()
+}
+
+fn matches_prefix(prefix: &str, path: &str) -> bool {
+    if prefix == "/" {
+        return true;
+    }
+    let mut prefix_segments = prefix.trim_start_matches('/').split('/');
+    let mut path_segments = path.trim_start_matches('/').split('/');
+    for expected in &mut prefix_segments {
+        let Some(actual) = path_segments.next() else {
+            return false;
+        };
+        if expected.starts_with(':') {
+            if actual.is_empty() {
+                return false;
+            }
+        } else if expected != actual {
+            return false;
+        }
+    }
+    true
 }
 
 fn mount_layouts(

@@ -14,4 +14,4 @@ repository = "https://github.com/moiCR/gpui-pages"
 readme = "README.md"
 
 [workspace.dependencies]
-gpui = { package = "gpui-pre", version = "=0.3.12" }
+gpui = { package = "gpui-pre", version = "=0.3.15" }

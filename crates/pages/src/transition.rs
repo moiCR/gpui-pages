@@ -1,9 +1,17 @@
+use crate::guard::{GuardContext, GuardDecision, NavigationGuard};
 use gpui::{
-    Animation, AnimationExt, AnyElement, AnyView, App, AppContext, Bounds, Context, Element,
-    ElementId, Entity, GlobalElementId, InspectorElementId, IntoElement, LayoutId, Pixels, Render,
-    Window, div, prelude::*, px,
+    Animation, AnimationExt, AnyElement, AnyView, App, AppContext, AsyncApp, Bounds, Context,
+    Element, ElementId, Entity, GlobalElementId, InspectorElementId, LayoutId, Pixels, Render,
+    Task, Window, div, prelude::*, px,
 };
-use std::{panic::Location, time::Duration};
+use std::{panic::Location, rc::Rc, time::Duration};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum NavigationDirection {
+    #[default]
+    Forward,
+    Back,
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum PageAnimation {
@@ -59,7 +67,7 @@ impl PageOptions {
         self
     }
 
-    pub(crate) fn effect(self, config: PagesConfig, opening: bool) -> Option<Effect> {
+    pub(crate) fn effect(self, config: &PagesConfig, opening: bool) -> Option<Effect> {
         let animation = if opening { self.open } else { self.close }.unwrap_or(config.animation);
         let duration = self.duration.unwrap_or(config.duration);
         (animation != PageAnimation::None && !duration.is_zero()).then_some(Effect {
@@ -70,11 +78,26 @@ impl PageOptions {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone)]
 pub struct PagesConfig {
     animation: PageAnimation,
     duration: Duration,
     easing: fn(f32) -> f32,
+    pub(crate) loading_delay: Duration,
+    pub(crate) max_redirects: usize,
+    pub(crate) guards: Vec<NavigationGuard>,
+}
+
+impl std::fmt::Debug for PagesConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PagesConfig")
+            .field("animation", &self.animation)
+            .field("duration", &self.duration)
+            .field("loading_delay", &self.loading_delay)
+            .field("max_redirects", &self.max_redirects)
+            .field("guards", &self.guards.len())
+            .finish()
+    }
 }
 
 impl Default for PagesConfig {
@@ -83,6 +106,9 @@ impl Default for PagesConfig {
             animation: PageAnimation::None,
             duration: Duration::from_millis(250),
             easing: |progress| 1.0 - (1.0 - progress).powi(3),
+            loading_delay: Duration::ZERO,
+            max_redirects: 8,
+            guards: Vec::new(),
         }
     }
 }
@@ -106,6 +132,32 @@ impl PagesConfig {
         self.easing = easing;
         self
     }
+
+    pub fn loading_delay(mut self, delay: Duration) -> Self {
+        self.loading_delay = delay;
+        self
+    }
+
+    pub fn max_redirects(mut self, max_redirects: usize) -> Self {
+        self.max_redirects = max_redirects;
+        self
+    }
+
+    pub fn guard(
+        mut self,
+        guard: impl Fn(&GuardContext, &mut App) -> GuardDecision + 'static,
+    ) -> Self {
+        self.guards.push(NavigationGuard::Sync(Rc::new(guard)));
+        self
+    }
+
+    pub fn async_guard(
+        mut self,
+        guard: impl Fn(GuardContext, AsyncApp) -> Task<GuardDecision> + 'static,
+    ) -> Self {
+        self.guards.push(NavigationGuard::Async(Rc::new(guard)));
+        self
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -115,10 +167,14 @@ pub(crate) struct Effect {
     easing: fn(f32) -> f32,
 }
 
+pub(crate) type OnCompleteFn = Box<dyn FnOnce(&mut App)>;
+
 pub(crate) struct Transition {
     current: AnyView,
     opening: Option<Effect>,
     outgoing: Option<(AnyView, Effect)>,
+    direction: NavigationDirection,
+    on_complete: Option<OnCompleteFn>,
 }
 
 impl Transition {
@@ -126,6 +182,8 @@ impl Transition {
         current: AnyView,
         opening: Option<Effect>,
         outgoing: Option<(AnyView, Effect)>,
+        direction: NavigationDirection,
+        on_complete: OnCompleteFn,
         cx: &mut App,
     ) -> Entity<Self> {
         cx.new(|cx| {
@@ -139,6 +197,8 @@ impl Transition {
                 current,
                 opening,
                 outgoing,
+                direction,
+                on_complete: Some(on_complete),
             }
         })
     }
@@ -153,6 +213,12 @@ impl Transition {
                 } else {
                     transition.outgoing = None;
                 }
+                if transition.opening.is_none()
+                    && transition.outgoing.is_none()
+                    && let Some(on_complete) = transition.on_complete.take()
+                {
+                    cx.defer(move |cx| on_complete(cx));
+                }
                 cx.notify();
             });
         })
@@ -162,7 +228,19 @@ impl Transition {
     pub(crate) fn finish(&mut self, cx: &mut Context<Self>) {
         self.opening = None;
         self.outgoing = None;
+        self.on_complete = None;
         cx.notify();
+    }
+
+    pub(crate) fn is_finished(&self) -> bool {
+        self.opening.is_none() && self.outgoing.is_none()
+    }
+
+    pub(crate) fn set_on_complete(&mut self, on_complete: OnCompleteFn) {
+        if self.is_finished() {
+            return;
+        }
+        self.on_complete = Some(on_complete);
     }
 }
 
@@ -176,10 +254,10 @@ impl Render for Transition {
                 div()
                     .absolute()
                     .inset_0()
-                    .child(animated(view.clone(), *effect, false))
+                    .child(animated(view.clone(), *effect, false, self.direction))
             }))
             .child(match self.opening {
-                Some(effect) => animated(self.current.clone(), effect, true),
+                Some(effect) => animated(self.current.clone(), effect, true, self.direction),
                 None => div()
                     .size_full()
                     .occlude()
@@ -189,11 +267,20 @@ impl Render for Transition {
     }
 }
 
-fn animated(view: AnyView, effect: Effect, opening: bool) -> AnyElement {
+fn animated(
+    view: AnyView,
+    effect: Effect,
+    opening: bool,
+    navigation_direction: NavigationDirection,
+) -> AnyElement {
     let element = if opening {
         div().size_full().occlude()
     } else {
         div().size_full()
+    };
+    let dir_multiplier = match navigation_direction {
+        NavigationDirection::Forward => 1.0,
+        NavigationDirection::Back => -1.0,
     };
     element
         .with_animation(
@@ -218,7 +305,7 @@ fn animated(view: AnyView, effect: Effect, opening: bool) -> AnyElement {
                     effect.animation,
                     PageAnimation::Slide | PageAnimation::SlideFade
                 ) {
-                    let direction = if opening { 1.0 } else { -1.0 };
+                    let direction = if opening { 1.0 } else { -1.0 } * dir_multiplier;
                     element = element
                         .relative()
                         .left(px(24.0 * direction * (1.0 - visibility)));
@@ -227,7 +314,7 @@ fn animated(view: AnyView, effect: Effect, opening: bool) -> AnyElement {
                     effect.animation,
                     PageAnimation::SlideUp | PageAnimation::SlideUpFade
                 ) {
-                    let direction = if opening { 1.0 } else { -1.0 };
+                    let direction = if opening { 1.0 } else { -1.0 } * dir_multiplier;
                     element = element
                         .relative()
                         .top(px(24.0 * direction * (1.0 - visibility)));
@@ -251,14 +338,6 @@ fn animated(view: AnyView, effect: Effect, opening: bool) -> AnyElement {
 struct RemScale {
     child: AnyElement,
     factor: f32,
-}
-
-impl IntoElement for RemScale {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
 }
 
 impl Element for RemScale {
@@ -324,14 +403,14 @@ mod tests {
     fn page_options_override_global_defaults() {
         let config = PagesConfig::new().default_animation(PageAnimation::SlideFade);
         let page = PageOptions::default().on_close(PageAnimation::None);
-        assert!(page.effect(config, false).is_none());
-        let opening = page.effect(config, true).expect("global opening effect");
+        assert!(page.effect(&config, false).is_none());
+        let opening = page.effect(&config, true).expect("global opening effect");
         assert_eq!(opening.animation, PageAnimation::SlideFade);
         assert_eq!(opening.duration, Duration::from_millis(250));
         let page = page
             .on_open(PageAnimation::ScaleFade)
             .duration(Duration::from_millis(90));
-        let opening = page.effect(config, true).expect("page opening effect");
+        let opening = page.effect(&config, true).expect("page opening effect");
         assert_eq!(opening.animation, PageAnimation::ScaleFade);
         assert_eq!(opening.duration, Duration::from_millis(90));
     }
