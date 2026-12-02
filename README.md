@@ -20,7 +20,7 @@ Directory-based routing for GPUI (`gpui-pre`), inspired by Next.js App Router. A
 | Dependency | Version |
 | --- | --- |
 | `gpui-pre` | `0.3.15` |
-| `gpui-kit` | `0.10.0` |
+| `gpui-kit` | `0.12.0` |
 
 ## Installation
 
