@@ -169,7 +169,7 @@ impl RoutedApplication {
             if let Some(title) = manager.read(cx).current_title(cx) {
                 window_options.titlebar.get_or_insert_default().title = Some(title);
             }
-            match cx.open_window(window_options, |window, cx| {
+            let open_task = cx.open_window(window_options, |window, cx| {
                 cx.new(|cx| {
                     let title_subscription =
                         cx.observe_in(&manager, window, move |_, manager, window, cx| {
@@ -185,13 +185,15 @@ impl RoutedApplication {
                         _title_subscription: title_subscription,
                     }
                 })
-            }) {
-                Ok(_) => cx.activate(true),
+            });
+            cx.spawn(async move |cx| match open_task.await {
+                Ok(_) => cx.update(|cx| cx.activate(true)),
                 Err(error) => {
                     eprintln!("{error}");
-                    cx.quit();
+                    cx.update(|cx| cx.quit());
                 }
-            }
+            })
+            .detach();
         });
     }
 }

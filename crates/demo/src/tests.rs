@@ -731,15 +731,14 @@ fn window_attach_resets_title_runs_on_mount_and_unmounts_transition() {
         let manager = PageManager::new(TEST_ROUTES, "/", cx).expect("mount");
         let manager = cx.new(|_| manager);
         let manager_for_window = manager.clone();
-        let window_handle = cx
-            .open_window(window_options, move |window, cx| {
-                window.set_window_title("Base Title");
-                PageManager::attach(&manager_for_window, window, cx);
-                manager_for_window
-            })
-            .expect("open headless window");
+        let open_task = cx.open_window(window_options, move |window, cx| {
+            window.set_window_title("Base Title");
+            PageManager::attach(&manager_for_window, window, cx);
+            manager_for_window
+        });
 
         cx.spawn(async move |cx| {
+            let window_handle = open_task.await.expect("open headless window");
             // Render once so on_mount drains and transition completes after 15ms
             let _ = window_handle.update(cx, |_, window, cx| {
                 window.refresh();

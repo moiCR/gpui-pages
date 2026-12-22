@@ -1,6 +1,6 @@
 # gpui-pages
 
-Directory-based routing for GPUI (`gpui-pre`), inspired by Next.js App Router. Automatically discover pages, nested layouts, dynamic segments, route groups, async loaders, and type-safe `AppRoute` enums at compile time without manual route tables.
+Directory-based routing for GPUI (`gpui`), inspired by Next.js App Router. Automatically discover pages, nested layouts, dynamic segments, route groups, async loaders, and type-safe `AppRoute` enums at compile time without manual route tables.
 
 ## Features
 
@@ -19,17 +19,17 @@ Directory-based routing for GPUI (`gpui-pre`), inspired by Next.js App Router. A
 
 | Dependency | Version |
 | --- | --- |
-| `gpui-pre` | `0.3.15` |
-| `gpui-kit` | `0.12.0` |
+| `gpui` | `0.3.0` |
+| `gpui-kit` | `1.1.0` |
 
 ## Installation
 
-Add `gpui-pages` and `gpui-pre-platform` to your dependencies. Enable only the `codegen` feature under `[build-dependencies]` so your build script generates routes without compiling the GPUI runtime.
+Add `gpui-pages` and `gpui_platform` to your dependencies. Enable only the `codegen` feature under `[build-dependencies]` so your build script generates routes without compiling the GPUI runtime.
 
 ```toml
 [dependencies]
 gpui-pages = "0.1"
-gpui_platform = { package = "gpui-pre-platform", version = "=0.3.15" }
+gpui_platform = { version = "=0.3.0" }
 
 [build-dependencies]
 gpui-pages = { version = "0.1", default-features = false, features = ["codegen"] }
