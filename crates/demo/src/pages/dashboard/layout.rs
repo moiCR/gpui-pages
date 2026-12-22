@@ -6,19 +6,20 @@ use gpui_pages::{
 };
 
 pub(crate) struct DashboardLayout {
-    child: AnyView,
     count: usize,
 }
 
 impl PageLayout for DashboardLayout {
-    fn new(child: AnyView, _: &mut Context<Self>) -> Self {
-        Self { child, count: 0 }
+    fn new(_: &mut Context<Self>) -> Self {
+        Self { count: 0 }
     }
 
-    fn set_child(&mut self, child: AnyView) {
-        self.child = child;
-    }
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(
+        &mut self,
+        child: AnyView,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         div()
             .mt_4()
             .child(TITLE)
@@ -32,6 +33,6 @@ impl PageLayout for DashboardLayout {
                         cx.notify();
                     })),
             )
-            .child(self.child.clone())
+            .child(child)
     }
 }

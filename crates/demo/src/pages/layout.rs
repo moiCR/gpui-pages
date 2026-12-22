@@ -4,18 +4,19 @@ use gpui_pages::{
     prelude::*,
 };
 
-pub(crate) struct RootLayout(AnyView);
+pub(crate) struct RootLayout;
 
 impl PageLayout for RootLayout {
-    fn new(child: AnyView, _: &mut Context<Self>) -> Self {
-        Self(child)
+    fn new(_: &mut Context<Self>) -> Self {
+        Self
     }
 
-    fn set_child(&mut self, child: AnyView) {
-        self.0 = child;
-    }
-
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(
+        &mut self,
+        child: AnyView,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let is_loading = router(window, cx).is_some_and(|manager| manager.read(cx).is_loading());
         let active_style = |el: gpui_pages::gpui::Stateful<gpui_pages::gpui::Div>| {
             el.font_weight(FontWeight::BOLD).text_color(rgb(0x3b82f6))
@@ -126,6 +127,6 @@ impl PageLayout for RootLayout {
             )
             .when(is_loading, |el| el.child("Routing: loading..."))
             .child("Root")
-            .child(self.0.clone())
+            .child(child)
     }
 }

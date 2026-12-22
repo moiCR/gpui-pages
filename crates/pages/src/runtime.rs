@@ -21,7 +21,7 @@ pub use crate::{
 };
 pub use gpui;
 use gpui::{
-    AnyView, App, AppContext, Application, Context, Empty, Entity, EventEmitter, Global,
+    AnyView, App, AppContext, Application, Context, Empty, Entity, EntityId, EventEmitter, Global,
     IntoElement, ParentElement, Render, SharedString, Styled, Subscription, Task, WeakEntity,
     Window, WindowId, WindowOptions, div,
 };
@@ -224,12 +224,33 @@ pub fn router(window: &Window, cx: &App) -> Option<Entity<PageManager>> {
         .upgrade()
 }
 
+#[derive(Default)]
+struct LayoutChildren(HashMap<EntityId, AnyView>);
+
+impl Global for LayoutChildren {}
+
 pub trait PageLayout: Render {
-    fn new(child: AnyView, cx: &mut Context<Self>) -> Self;
-    fn set_child(&mut self, child: AnyView);
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement;
+    fn new(cx: &mut Context<Self>) -> Self;
+    fn render(
+        &mut self,
+        child: AnyView,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement;
 
     fn on_mount(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {}
+}
+
+pub fn render_layout<L: PageLayout>(
+    layout: &mut L,
+    window: &mut Window,
+    cx: &mut Context<L>,
+) -> impl IntoElement {
+    let child = cx
+        .try_global::<LayoutChildren>()
+        .and_then(|children| children.0.get(&cx.entity_id()).cloned())
+        .unwrap_or_else(|| cx.new(|_| Empty).into());
+    <L as PageLayout>::render(layout, child, window, cx)
 }
 
 pub trait Page: Render {
@@ -329,14 +350,26 @@ pub struct MountedLayout {
 
 impl MountedLayout {
     pub fn new<L: PageLayout>(child: AnyView, cx: &mut App) -> Self {
-        let entity = cx.new(|cx| L::new(child, cx));
+        let entity = cx.new(|cx| L::new(cx));
+        let entity_id = entity.entity_id();
+        cx.default_global::<LayoutChildren>()
+            .0
+            .insert(entity_id, child);
+        cx.observe_release(&entity, move |_, cx| {
+            if cx.has_global::<LayoutChildren>() {
+                cx.global_mut::<LayoutChildren>().0.remove(&entity_id);
+            }
+        })
+        .detach();
         let notify_entity = entity.clone();
         let mount_entity = entity.clone();
         Self {
             view: entity.clone().into(),
             update_child: Box::new(move |child, cx| {
-                entity.update(cx, |layout, cx| {
-                    layout.set_child(child);
+                cx.default_global::<LayoutChildren>()
+                    .0
+                    .insert(entity_id, child);
+                entity.update(cx, |_, cx| {
                     cx.notify();
                 });
             }),

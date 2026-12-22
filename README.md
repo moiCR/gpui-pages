@@ -116,18 +116,14 @@ Place a `layout.rs` file in any directory under `src/pages/` to wrap that direct
 ```rust
 use gpui_pages::prelude::*;
 
-pub(crate) struct RootLayout(AnyView);
+pub(crate) struct RootLayout;
 
 impl PageLayout for RootLayout {
-    fn new(child: AnyView, _: &mut Context<Self>) -> Self {
-        Self(child)
+    fn new(_: &mut Context<Self>) -> Self {
+        Self
     }
 
-    fn set_child(&mut self, child: AnyView) {
-        self.0 = child;
-    }
-
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, child: AnyView, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         div()
             .size_full()
             .child(
@@ -136,7 +132,7 @@ impl PageLayout for RootLayout {
                     .active_style(|el| el.underline())
                     .child("Home"),
             )
-            .child(self.0.clone())
+            .child(child)
     }
 }
 ```

@@ -244,8 +244,13 @@ fn generate_parts(
         let module = rust_module(&entry.name);
         let component = &entry.component;
         let trait_name = entry.trait_name;
+        let body = if trait_name == "PageLayout" {
+            String::from("::gpui_pages::render_layout(self, window, cx)")
+        } else {
+            format!("<Self as ::gpui_pages::{trait_name}>::render(self, window, cx)")
+        };
         output.push_str(&format!(
-            "\nimpl ::gpui_pages::gpui::Render for {module}::{component} {{\n    fn render(&mut self, window: &mut ::gpui_pages::gpui::Window, cx: &mut ::gpui_pages::gpui::Context<Self>) -> impl ::gpui_pages::gpui::IntoElement {{\n        <Self as ::gpui_pages::{trait_name}>::render(self, window, cx)\n    }}\n}}\n"
+            "\nimpl ::gpui_pages::gpui::Render for {module}::{component} {{\n    fn render(&mut self, window: &mut ::gpui_pages::gpui::Window, cx: &mut ::gpui_pages::gpui::Context<Self>) -> impl ::gpui_pages::gpui::IntoElement {{\n        {body}\n    }}\n}}\n"
         ));
     }
     Ok(GeneratedPages {

@@ -140,6 +140,11 @@ fn generates_updated_routes_as_directories_and_layouts_change()
     assert!(!generated.registry.contains("pub mod"));
     assert!(generated.registry.contains("path: \"/account\""));
     assert!(generated.registry.contains("pages::account::layout"));
+    assert!(
+        generated
+            .registry
+            .contains("::gpui_pages::render_layout(self, window, cx)")
+    );
 
     fs::remove_file(layout)?;
     assert!(!generate(&fixture.0)?.contains("pages::account::layout"));
