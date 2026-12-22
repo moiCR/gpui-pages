@@ -8,6 +8,8 @@ mod link;
 #[cfg(feature = "runtime")]
 mod loader;
 #[cfg(feature = "runtime")]
+mod middleware;
+#[cfg(feature = "runtime")]
 mod runtime;
 #[cfg(feature = "runtime")]
 mod transition;

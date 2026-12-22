@@ -174,6 +174,13 @@ impl Fixture {
         fs::write(&path, "")?;
         Ok(path)
     }
+
+    fn add_src(&self, name: &str) -> io::Result<PathBuf> {
+        let path = self.0.join("src").join(name);
+        fs::create_dir_all(path.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
+        fs::write(&path, "")?;
+        Ok(path)
+    }
 }
 
 impl Drop for Fixture {
@@ -482,5 +489,101 @@ fn discovers_special_files_async_pages_app_route_and_directories()
     assert!(generated.registry.contains("DashboardById { id: String },"));
     assert!(generated.registry.contains("UserProfileUserId { user_id: String },"));
     assert!(generated.registry.contains("impl ::gpui_pages::gpui::Render for r#pages::r#error::RootError"));
+    Ok(())
+}
+
+#[test]
+fn discovers_sync_and_async_root_middleware_without_render_impl()
+-> Result<(), Box<dyn std::error::Error>> {
+    let fixture = Fixture::new()?;
+    fs::write(
+        fixture.add("mod.rs")?,
+        "pub struct Home; impl Page for Home {}",
+    )?;
+
+    let without_mw = generate(&fixture.0)?;
+    assert!(without_mw.contains("middleware: None"));
+    assert!(!without_mw.contains("__gpui_pages_middleware"));
+
+    let mw = fixture.add_src("middleware.rs")?;
+    fs::write(
+        &mw,
+        "pub struct AppMiddleware; impl Middleware for AppMiddleware {}",
+    )?;
+
+    let mut tracked = Vec::new();
+    let generated = crate::generate::generate_tracking(&fixture.0, |path| {
+        tracked.push(path.to_owned());
+    })?;
+    assert!(tracked.contains(&mw));
+    assert!(generated.modules.contains("#[path = \"middleware.rs\"]\npub mod __gpui_pages_middleware;"));
+    assert!(
+        generated
+            .registry
+            .contains("pub use self::pages::__gpui_pages_middleware as middleware;")
+    );
+    assert!(generated.registry.contains(
+        "Some(::gpui_pages::MiddlewareHandler::Sync { matcher: <r#pages::__gpui_pages_middleware::AppMiddleware as ::gpui_pages::Middleware>::matcher, handle: <r#pages::__gpui_pages_middleware::AppMiddleware as ::gpui_pages::Middleware>::handle })"
+    ));
+    assert!(!generated.registry.contains("Render for r#pages::__gpui_pages_middleware"));
+    assert!(!generated.registry.contains("AppMiddleware as ::gpui_pages::gpui::Render"));
+
+    fs::write(
+        &mw,
+        "pub(crate) struct AsyncAppMiddleware; impl AsyncMiddleware for AsyncAppMiddleware {}",
+    )?;
+    let generated_async = generate(&fixture.0)?;
+    assert!(generated_async.contains(
+        "Some(::gpui_pages::MiddlewareHandler::Async { matcher: <r#pages::__gpui_pages_middleware::AsyncAppMiddleware as ::gpui_pages::AsyncMiddleware>::matcher, handle: <r#pages::__gpui_pages_middleware::AsyncAppMiddleware as ::gpui_pages::AsyncMiddleware>::handle })"
+    ));
+    assert!(!generated_async.contains("Render for r#pages::__gpui_pages_middleware"));
+    assert!(generated_async.contains("AsyncAppMiddleware as ::gpui_pages::AsyncMiddleware"));
+    Ok(())
+}
+
+#[test]
+fn rejects_invalid_middleware_and_module_collisions() -> Result<(), Box<dyn std::error::Error>> {
+    let fixture = Fixture::new()?;
+    fs::write(
+        fixture.add("mod.rs")?,
+        "pub struct Home; impl Page for Home {}",
+    )?;
+    let mw = fixture.add_src("middleware.rs")?;
+
+    for (source, expected) in [
+        ("pub struct Mw;", "expected one top-level"),
+        ("pub struct Mw; impl Page for Mw {}", "expected one top-level"),
+        (
+            "pub struct A; pub struct B; impl Middleware for A {} impl AsyncMiddleware for B {}",
+            "multiple",
+        ),
+        ("struct Mw; impl Middleware for Mw {}", "non-generic pub"),
+        (
+            "pub struct Mw<T>(T); impl<T> Middleware for Mw<T> {}",
+            "non-generic pub",
+        ),
+    ] {
+        fs::write(&mw, source)?;
+        assert!(
+            matches!(
+                generate(&fixture.0),
+                Err(GenerateError::InvalidComponent { path, reason })
+                    if path == mw && reason.contains(expected)
+            ),
+            "expected error containing {expected:?} for {source:?}"
+        );
+    }
+
+    let colliding_fixture = Fixture::new()?;
+    fs::write(
+        colliding_fixture.add("mod.rs")?,
+        "pub struct Home; impl Page for Home {}",
+    )?;
+    let colliding = colliding_fixture.add("__gpui_pages_middleware/mod.rs")?;
+    assert!(matches!(
+        generate(&colliding_fixture.0),
+        Err(GenerateError::MiddlewareCollision(path))
+            if Some(path.as_path()) == colliding.parent()
+    ));
     Ok(())
 }

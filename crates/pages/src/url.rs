@@ -94,6 +94,24 @@ pub(crate) struct ParsedLocation {
     pub(crate) fragment: Option<SharedString>,
 }
 
+impl ParsedLocation {
+    pub(crate) fn to_raw_url(&self) -> SharedString {
+        if self.query.is_none() && self.fragment.is_none() {
+            return self.path.clone();
+        }
+        let mut url = self.path.to_string();
+        if let Some(query) = &self.query {
+            url.push('?');
+            url.push_str(query);
+        }
+        if let Some(fragment) = &self.fragment {
+            url.push('#');
+            url.push_str(fragment);
+        }
+        SharedString::from(url)
+    }
+}
+
 pub(crate) fn parse_location(raw: &str) -> Option<ParsedLocation> {
     let (before_fragment, fragment) = match raw.split_once('#') {
         Some((rest, frag)) => (rest, (!frag.is_empty()).then(|| SharedString::from(frag.to_owned()))),

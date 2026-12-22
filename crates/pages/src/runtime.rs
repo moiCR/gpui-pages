@@ -10,6 +10,10 @@ pub use crate::{
         AsyncPage, ErrorPage, LoadedPageFactory, PageError, load_async_page, mount_error_page,
         mount_simple_page,
     },
+    middleware::{
+        AsyncMiddleware, Middleware, MiddlewareContext, MiddlewareHandler, MiddlewareMatcher,
+        MiddlewareResponse,
+    },
     transition::{PageAnimation, PageOptions, PagesConfig},
     url::{
         IntoRoutePath, RouteParams, normalize_route_path, percent_decode, percent_encode_segment,
@@ -305,7 +309,8 @@ pub fn mount_layout<L: PageLayout>(child: AnyView, cx: &mut App) -> MountedLayou
 
 pub mod prelude {
     pub use crate::{
-        ApplicationExt, AsyncPage, ErrorPage, GuardContext, GuardDecision, IntoRoutePath, Link,
+        ApplicationExt, AsyncMiddleware, AsyncPage, ErrorPage, GuardContext, GuardDecision,
+        IntoRoutePath, Link, Middleware, MiddlewareContext, MiddlewareMatcher, MiddlewareResponse,
         NavigationData, NavigationEvent, Page, PageAnimation, PageError, PageLayout, PageOptions,
         PagesConfig, RouteParams, include_pages, router,
     };
@@ -397,6 +402,7 @@ pub struct NotFoundRoute {
 pub struct PageRoutes {
     pub routes: &'static [Route],
     pub not_found: &'static [NotFoundRoute],
+    pub middleware: Option<MiddlewareHandler>,
 }
 
 impl Deref for PageRoutes {
@@ -416,6 +422,7 @@ impl IntoRouteTable for &'static [Route] {
         PageRoutes {
             routes: self,
             not_found: &[],
+            middleware: None,
         }
     }
 }
@@ -445,6 +452,10 @@ pub enum NavigationEvent {
         reason: Option<SharedString>,
     },
     Redirected {
+        from: SharedString,
+        to: SharedString,
+    },
+    Rewritten {
         from: SharedString,
         to: SharedString,
     },
@@ -491,6 +502,7 @@ enum HistoryMode {
 enum ResolvedTarget {
     Matched(&'static Route),
     NotFound(&'static NotFoundRoute),
+    Pending,
 }
 
 impl ResolvedTarget {
@@ -498,6 +510,7 @@ impl ResolvedTarget {
         match self {
             Self::Matched(route) => (route.options)(),
             Self::NotFound(route) => (route.options)(),
+            Self::Pending => PageOptions::default(),
         }
     }
 
@@ -505,6 +518,7 @@ impl ResolvedTarget {
         let layouts = match self {
             Self::Matched(route) => route.layouts,
             Self::NotFound(route) => route.layouts,
+            Self::Pending => return &[],
         };
         match layouts {
             [root, nested @ ..] if options.omit_root_layout && root.is_root => nested,
@@ -521,28 +535,31 @@ struct RouteMatch {
 }
 
 impl RouteMatch {
-    fn matches_location(&self, other: &Self) -> bool {
-        self.location == other.location
-    }
-
     fn raw_location(&self) -> String {
-        let mut url = self.location.path.to_string();
-        if let Some(query) = &self.location.query {
-            url.push('?');
-            url.push_str(query);
-        }
-        if let Some(fragment) = &self.location.fragment {
-            url.push('#');
-            url.push_str(fragment);
-        }
-        url
+        self.location.to_raw_url().to_string()
     }
 }
 
-struct PendingInitialLoad {
-    resolved: RouteMatch,
-    loader: AsyncPageLoader,
-    seq: u64,
+enum PendingInitialLoad {
+    AsyncPage {
+        resolved: RouteMatch,
+        loader: AsyncPageLoader,
+        seq: u64,
+    },
+    AsyncMiddleware {
+        location: ParsedLocation,
+        seq: u64,
+    },
+}
+
+enum PipelineStage {
+    Middleware {
+        location: ParsedLocation,
+    },
+    Guards {
+        resolved: RouteMatch,
+        guard_idx: usize,
+    },
 }
 
 pub struct PageManager {
@@ -619,7 +636,85 @@ impl PageManager {
         }
         let table = routes.into_route_table();
         let target_path = path.to_route_path();
-        let active = resolve_route(table, target_path.as_ref())?;
+        let mut location = parse_location(target_path.as_ref())
+            .ok_or_else(|| NavigationError::UnknownRoute(target_path.into_owned()))?;
+
+        let active = match table.middleware {
+            Some(MiddlewareHandler::Sync { matcher, handle }) => {
+                let mut redirects = 0usize;
+                loop {
+                    if !matcher().matches(location.path.as_ref()) {
+                        break resolve_location(table, location)?;
+                    }
+                    let ctx = MiddlewareContext {
+                        from: None,
+                        to: location.path.clone(),
+                        raw_url: location.to_raw_url(),
+                        params: try_match_params(table, &location),
+                    };
+                    match handle(&ctx, cx) {
+                        MiddlewareResponse::Next => {
+                            break resolve_location(table, location)?;
+                        }
+                        MiddlewareResponse::Rewrite(next) => {
+                            break resolve_rewrite(table, location, next.as_ref())?;
+                        }
+                        MiddlewareResponse::Redirect(next) => {
+                            redirects += 1;
+                            if redirects > config.max_redirects {
+                                return Err(NavigationError::RedirectLoop(next.to_string()));
+                            }
+                            location = parse_location(next.as_ref()).ok_or_else(|| {
+                                NavigationError::UnknownRoute(next.to_string())
+                            })?;
+                        }
+                        MiddlewareResponse::Cancel(reason) => {
+                            return Err(NavigationError::Blocked(
+                                reason.map(|text| text.to_string()),
+                            ));
+                        }
+                    }
+                }
+            }
+            Some(MiddlewareHandler::Async { matcher, .. })
+                if matcher().matches(location.path.as_ref()) =>
+            {
+                let empty_view: AnyView = cx.new(|_| Empty).into();
+                let active = RouteMatch {
+                    target: ResolvedTarget::Pending,
+                    params: RouteParams::empty(&location),
+                    location: location.clone(),
+                };
+                return Ok(Self {
+                    table,
+                    active: active.clone(),
+                    active_layouts: &[],
+                    layouts: Vec::new(),
+                    view: empty_view.clone(),
+                    page: empty_view,
+                    config,
+                    transition: None,
+                    transition_id: 1,
+                    transition_depth: 0,
+                    history: vec![active],
+                    history_index: 0,
+                    navigation_seq: 1,
+                    pending_task: None,
+                    loading_timer_task: None,
+                    pending_initial_load: Some(PendingInitialLoad::AsyncMiddleware {
+                        location,
+                        seq: 1,
+                    }),
+                    is_loading: true,
+                    before_leave_check: None,
+                    dynamic_title: None,
+                    custom_title: None,
+                    pending_mounts: Vec::new(),
+                });
+            }
+            _ => resolve_location(table, location)?,
+        };
+
         let options = active.target.options();
         let active_layouts = active.target.active_layouts(options);
         let mut pending_mounts = Vec::new();
@@ -641,7 +736,7 @@ impl PageManager {
                 }
                 PageMount::Async(loader_fn) => {
                     is_loading = true;
-                    pending_initial_load = Some(PendingInitialLoad {
+                    pending_initial_load = Some(PendingInitialLoad::AsyncPage {
                         resolved: active.clone(),
                         loader: loader_fn,
                         seq: 1,
@@ -664,6 +759,7 @@ impl PageManager {
                 dynamic_title = Some(mounted.dynamic_title);
                 mounted.view
             }
+            ResolvedTarget::Pending => cx.new(|_| Empty).into(),
         };
 
         let transition_id = 1;
@@ -734,19 +830,43 @@ impl PageManager {
         let Some(pending) = self.pending_initial_load.take() else {
             return;
         };
-        self.spawn_async_pipeline(
-            pending.resolved,
-            Vec::new(),
-            0,
-            0,
-            pending.seq,
-            None,
-            HistoryMode::Reload,
-            NavigationDirection::Forward,
-            None,
-            Some(pending.loader),
-            cx,
-        );
+        match pending {
+            PendingInitialLoad::AsyncPage {
+                resolved,
+                loader,
+                seq,
+            } => {
+                self.spawn_async_pipeline(
+                    PipelineStage::Guards {
+                        resolved,
+                        guard_idx: 0,
+                    },
+                    Vec::new(),
+                    0,
+                    seq,
+                    None,
+                    HistoryMode::Reload,
+                    NavigationDirection::Forward,
+                    None,
+                    Some(loader),
+                    cx,
+                );
+            }
+            PendingInitialLoad::AsyncMiddleware { location, seq } => {
+                self.spawn_async_pipeline(
+                    PipelineStage::Middleware { location },
+                    Vec::new(),
+                    0,
+                    seq,
+                    None,
+                    HistoryMode::Reload,
+                    NavigationDirection::Forward,
+                    None,
+                    None,
+                    cx,
+                );
+            }
+        }
     }
 
     fn complete_transition(&mut self, seq: u64, cx: &mut Context<Self>) {
@@ -1017,10 +1137,11 @@ impl PageManager {
         }
 
         let mut mode = mode;
-        let mut resolved = resolve_route(self.table, &target_str)?;
+        let location = parse_location(&target_str)
+            .ok_or_else(|| NavigationError::UnknownRoute(target_str.clone()))?;
         if matches!(mode, HistoryMode::Push | HistoryMode::Replace)
             && !self.is_loading
-            && self.active.matches_location(&resolved)
+            && self.active.location == location
         {
             if data.is_none() {
                 return Ok(());
@@ -1030,7 +1151,7 @@ impl PageManager {
 
         cx.emit(NavigationEvent::WillNavigate {
             from: from_path.clone(),
-            to: resolved.location.path.clone(),
+            to: location.path.clone(),
         });
 
         self.navigation_seq += 1;
@@ -1041,66 +1162,175 @@ impl PageManager {
         self.pending_initial_load = None;
 
         let guards = self.config.guards.clone();
-        let mut guard_idx = 0usize;
-        while guard_idx < guards.len() {
-            match &guards[guard_idx] {
-                NavigationGuard::Sync(guard_fn) => {
-                    let ctx = GuardContext {
-                        from: Some(from_path.clone()),
-                        to: resolved.location.path.clone(),
-                        params: resolved.params.clone(),
-                    };
-                    match guard_fn(&ctx, cx) {
-                        GuardDecision::Allow => {
-                            guard_idx += 1;
-                        }
-                        GuardDecision::Cancel(reason) => {
-                            cx.emit(NavigationEvent::Blocked {
-                                from: from_path,
-                                to: resolved.location.path,
-                                reason: reason.clone(),
-                            });
-                            return Err(NavigationError::Blocked(
-                                reason.map(|text| text.to_string()),
-                            ));
-                        }
-                        GuardDecision::Redirect(next) => {
-                            redirects += 1;
-                            if redirects > self.config.max_redirects {
+        let mut stage = PipelineStage::Middleware { location };
+        let resolved = loop {
+            match stage {
+                PipelineStage::Middleware { location } => match self.table.middleware {
+                    Some(MiddlewareHandler::Sync { matcher, handle })
+                        if matcher().matches(location.path.as_ref()) =>
+                    {
+                        let ctx = MiddlewareContext {
+                            from: Some(from_path.clone()),
+                            to: location.path.clone(),
+                            raw_url: location.to_raw_url(),
+                            params: try_match_params(self.table, &location),
+                        };
+                        match handle(&ctx, cx) {
+                            MiddlewareResponse::Next => {
+                                let resolved = resolve_location(self.table, location)?;
+                                stage = PipelineStage::Guards {
+                                    resolved,
+                                    guard_idx: 0,
+                                };
+                            }
+                            MiddlewareResponse::Rewrite(next) => {
+                                cx.emit(NavigationEvent::Rewritten {
+                                    from: location.path.clone(),
+                                    to: next.clone(),
+                                });
+                                let resolved =
+                                    resolve_rewrite(self.table, location, next.as_ref())?;
+                                stage = PipelineStage::Guards {
+                                    resolved,
+                                    guard_idx: 0,
+                                };
+                            }
+                            MiddlewareResponse::Redirect(next) => {
+                                redirects += 1;
+                                if redirects > self.config.max_redirects {
+                                    cx.emit(NavigationEvent::Blocked {
+                                        from: from_path,
+                                        to: next.clone(),
+                                        reason: Some(SharedString::from("redirect loop")),
+                                    });
+                                    return Err(NavigationError::RedirectLoop(next.to_string()));
+                                }
+                                cx.emit(NavigationEvent::Redirected {
+                                    from: location.path,
+                                    to: next.clone(),
+                                });
+                                let next_loc = parse_location(next.as_ref()).ok_or_else(|| {
+                                    NavigationError::UnknownRoute(next.to_string())
+                                })?;
+                                stage = PipelineStage::Middleware { location: next_loc };
+                            }
+                            MiddlewareResponse::Cancel(reason) => {
                                 cx.emit(NavigationEvent::Blocked {
                                     from: from_path,
-                                    to: next.clone(),
-                                    reason: Some(SharedString::from("redirect loop")),
+                                    to: location.path,
+                                    reason: reason.clone(),
                                 });
-                                return Err(NavigationError::RedirectLoop(next.to_string()));
+                                return Err(NavigationError::Blocked(
+                                    reason.map(|text| text.to_string()),
+                                ));
                             }
-                            cx.emit(NavigationEvent::Redirected {
-                                from: resolved.location.path.clone(),
-                                to: next.clone(),
-                            });
-                            resolved = resolve_route(self.table, next.as_ref())?;
-                            guard_idx = 0;
                         }
                     }
-                }
-                NavigationGuard::Async(_) => {
-                    self.spawn_async_pipeline(
-                        resolved,
-                        guards,
-                        guard_idx,
-                        redirects,
-                        seq,
-                        data,
-                        mode,
-                        direction,
-                        Some(from_path),
-                        None,
-                        cx,
-                    );
-                    return Ok(());
+                    Some(MiddlewareHandler::Async { matcher, .. })
+                        if matcher().matches(location.path.as_ref()) =>
+                    {
+                        self.spawn_async_pipeline(
+                            PipelineStage::Middleware { location },
+                            guards,
+                            redirects,
+                            seq,
+                            data,
+                            mode,
+                            direction,
+                            Some(from_path),
+                            None,
+                            cx,
+                        );
+                        return Ok(());
+                    }
+                    _ => {
+                        let resolved = resolve_location(self.table, location)?;
+                        stage = PipelineStage::Guards {
+                            resolved,
+                            guard_idx: 0,
+                        };
+                    }
+                },
+                PipelineStage::Guards {
+                    resolved,
+                    mut guard_idx,
+                } => {
+                    let mut redirected = None;
+                    while guard_idx < guards.len() {
+                        match &guards[guard_idx] {
+                            NavigationGuard::Sync(guard_fn) => {
+                                let ctx = GuardContext {
+                                    from: Some(from_path.clone()),
+                                    to: resolved.location.path.clone(),
+                                    params: resolved.params.clone(),
+                                };
+                                match guard_fn(&ctx, cx) {
+                                    GuardDecision::Allow => {
+                                        guard_idx += 1;
+                                    }
+                                    GuardDecision::Cancel(reason) => {
+                                        cx.emit(NavigationEvent::Blocked {
+                                            from: from_path,
+                                            to: resolved.location.path,
+                                            reason: reason.clone(),
+                                        });
+                                        return Err(NavigationError::Blocked(
+                                            reason.map(|text| text.to_string()),
+                                        ));
+                                    }
+                                    GuardDecision::Redirect(next) => {
+                                        redirects += 1;
+                                        if redirects > self.config.max_redirects {
+                                            cx.emit(NavigationEvent::Blocked {
+                                                from: from_path,
+                                                to: next.clone(),
+                                                reason: Some(SharedString::from("redirect loop")),
+                                            });
+                                            return Err(NavigationError::RedirectLoop(
+                                                next.to_string(),
+                                            ));
+                                        }
+                                        cx.emit(NavigationEvent::Redirected {
+                                            from: resolved.location.path.clone(),
+                                            to: next.clone(),
+                                        });
+                                        let next_loc =
+                                            parse_location(next.as_ref()).ok_or_else(|| {
+                                                NavigationError::UnknownRoute(next.to_string())
+                                            })?;
+                                        redirected = Some(next_loc);
+                                        break;
+                                    }
+                                }
+                            }
+                            NavigationGuard::Async(_) => {
+                                self.spawn_async_pipeline(
+                                    PipelineStage::Guards {
+                                        resolved,
+                                        guard_idx,
+                                    },
+                                    guards,
+                                    redirects,
+                                    seq,
+                                    data,
+                                    mode,
+                                    direction,
+                                    Some(from_path),
+                                    None,
+                                    cx,
+                                );
+                                return Ok(());
+                            }
+                        }
+                    }
+                    if let Some(next_loc) = redirected {
+                        stage = PipelineStage::Middleware { location: next_loc };
+                    } else {
+                        break resolved;
+                    }
                 }
             }
-        }
+        };
 
         match resolved.target {
             ResolvedTarget::Matched(route) => match route.mount {
@@ -1110,9 +1340,11 @@ impl PageManager {
                 }
                 PageMount::Async(loader_fn) => {
                     self.spawn_async_pipeline(
-                        resolved,
+                        PipelineStage::Guards {
+                            resolved,
+                            guard_idx: 0,
+                        },
                         Vec::new(),
-                        0,
                         redirects,
                         seq,
                         data,
@@ -1128,6 +1360,7 @@ impl PageManager {
                 let mounted = (not_found.mount)(&resolved.params, data, cx);
                 self.commit_navigation(resolved, mounted, mode, direction, true, cx);
             }
+            ResolvedTarget::Pending => {}
         }
         Ok(())
     }
@@ -1135,9 +1368,8 @@ impl PageManager {
     #[allow(clippy::too_many_arguments)]
     fn spawn_async_pipeline(
         &mut self,
-        mut resolved: RouteMatch,
+        mut stage: PipelineStage,
         guards: Vec<NavigationGuard>,
-        mut guard_idx: usize,
         mut redirects: usize,
         seq: u64,
         data: Option<NavigationData>,
@@ -1150,98 +1382,314 @@ impl PageManager {
         let table = self.table;
         let max_redirects = self.config.max_redirects;
         let task = cx.spawn(async move |manager, cx| {
-            if preselected_loader.is_none() {
-                while guard_idx < guards.len() {
+            let resolved = if let Some(loader_fn) = preselected_loader {
+                let PipelineStage::Guards { resolved, .. } = stage else {
+                    return;
+                };
+                let Ok(()) = manager.update(cx, |this, cx| {
+                    this.begin_loading(&resolved, seq, cx);
+                }) else {
+                    return;
+                };
+                let load_task = cx.update(|cx| loader_fn(resolved.params.clone(), cx));
+                let result = load_task.await;
+                let _ = manager.update(cx, |this, cx| {
+                    if this.navigation_seq != seq {
+                        return;
+                    }
+                    this.is_loading = false;
+                    this.loading_timer_task = None;
+                    match result {
+                        Ok(factory) => {
+                            let mounted = factory(&resolved.params, data, cx);
+                            this.commit_navigation(resolved, mounted, mode, direction, false, cx);
+                        }
+                        Err(message) => {
+                            this.handle_load_error(resolved, message, mode, direction, cx);
+                        }
+                    }
+                });
+                return;
+            } else {
+                loop {
                     if !manager
                         .read_with(cx, |this, _| this.navigation_seq == seq)
                         .unwrap_or(false)
                     {
                         return;
                     }
-                    let ctx = GuardContext {
-                        from: from_path.clone(),
-                        to: resolved.location.path.clone(),
-                        params: resolved.params.clone(),
-                    };
-                    let decision = match &guards[guard_idx] {
-                        NavigationGuard::Sync(guard_fn) => {
-                            let guard_fn = guard_fn.clone();
-                            cx.update(|cx| guard_fn(&ctx, cx))
-                        }
-                        NavigationGuard::Async(guard_fn) => {
-                            let task = guard_fn(ctx, cx.clone());
-                            task.await
-                        }
-                    };
-                    if !manager
-                        .read_with(cx, |this, _| this.navigation_seq == seq)
-                        .unwrap_or(false)
-                    {
-                        return;
-                    }
-                    match decision {
-                        GuardDecision::Allow => {
-                            guard_idx += 1;
-                        }
-                        GuardDecision::Cancel(reason) => {
-                            let _ = manager.update(cx, |this, cx| {
-                                if this.navigation_seq != seq {
+                    match stage {
+                        PipelineStage::Middleware { location } => match table.middleware {
+                            Some(handler) if handler.matches(location.path.as_ref()) => {
+                                let ctx = MiddlewareContext {
+                                    from: from_path.clone(),
+                                    to: location.path.clone(),
+                                    raw_url: location.to_raw_url(),
+                                    params: try_match_params(table, &location),
+                                };
+                                let response = match handler {
+                                    MiddlewareHandler::Sync { handle, .. } => {
+                                        cx.update(|cx| handle(&ctx, cx))
+                                    }
+                                    MiddlewareHandler::Async { handle, .. } => {
+                                        let mw_task = cx.update(|cx| handle(ctx, cx));
+                                        mw_task.await
+                                    }
+                                };
+                                if !manager
+                                    .read_with(cx, |this, _| this.navigation_seq == seq)
+                                    .unwrap_or(false)
+                                {
                                     return;
                                 }
-                                cx.emit(NavigationEvent::Blocked {
-                                    from: from_path
-                                        .clone()
-                                        .unwrap_or_else(|| this.active.location.path.clone()),
-                                    to: resolved.location.path.clone(),
-                                    reason,
-                                });
-                            });
-                            return;
-                        }
-                        GuardDecision::Redirect(next) => {
-                            redirects += 1;
-                            if redirects > max_redirects {
-                                let _ = manager.update(cx, |this, cx| {
-                                    if this.navigation_seq != seq {
+                                match response {
+                                    MiddlewareResponse::Next => {
+                                        match resolve_location(table, location) {
+                                            Ok(resolved) => {
+                                                stage = PipelineStage::Guards {
+                                                    resolved,
+                                                    guard_idx: 0,
+                                                };
+                                            }
+                                            Err(_) => {
+                                                let _ = manager.update(cx, |this, cx| {
+                                                    if this.navigation_seq == seq {
+                                                        this.is_loading = false;
+                                                        cx.notify();
+                                                    }
+                                                });
+                                                return;
+                                            }
+                                        }
+                                    }
+                                    MiddlewareResponse::Rewrite(next) => {
+                                        let _ = manager.update(cx, |this, cx| {
+                                            if this.navigation_seq == seq {
+                                                cx.emit(NavigationEvent::Rewritten {
+                                                    from: location.path.clone(),
+                                                    to: next.clone(),
+                                                });
+                                            }
+                                        });
+                                        match resolve_rewrite(table, location, next.as_ref()) {
+                                            Ok(resolved) => {
+                                                stage = PipelineStage::Guards {
+                                                    resolved,
+                                                    guard_idx: 0,
+                                                };
+                                            }
+                                            Err(_) => {
+                                                let _ = manager.update(cx, |this, cx| {
+                                                    if this.navigation_seq == seq {
+                                                        this.is_loading = false;
+                                                        cx.notify();
+                                                    }
+                                                });
+                                                return;
+                                            }
+                                        }
+                                    }
+                                    MiddlewareResponse::Redirect(next) => {
+                                        redirects += 1;
+                                        if redirects > max_redirects {
+                                            let _ = manager.update(cx, |this, cx| {
+                                                if this.navigation_seq != seq {
+                                                    return;
+                                                }
+                                                this.is_loading = false;
+                                                cx.emit(NavigationEvent::Blocked {
+                                                    from: from_path.clone().unwrap_or_else(|| {
+                                                        this.active.location.path.clone()
+                                                    }),
+                                                    to: next.clone(),
+                                                    reason: Some(SharedString::from(
+                                                        "redirect loop",
+                                                    )),
+                                                });
+                                                cx.notify();
+                                            });
+                                            return;
+                                        }
+                                        let _ = manager.update(cx, |this, cx| {
+                                            if this.navigation_seq == seq {
+                                                cx.emit(NavigationEvent::Redirected {
+                                                    from: location.path.clone(),
+                                                    to: next.clone(),
+                                                });
+                                            }
+                                        });
+                                        match parse_location(next.as_ref()) {
+                                            Some(next_loc) => {
+                                                stage = PipelineStage::Middleware {
+                                                    location: next_loc,
+                                                };
+                                            }
+                                            None => {
+                                                let _ = manager.update(cx, |this, cx| {
+                                                    if this.navigation_seq == seq {
+                                                        this.is_loading = false;
+                                                        cx.notify();
+                                                    }
+                                                });
+                                                return;
+                                            }
+                                        }
+                                    }
+                                    MiddlewareResponse::Cancel(reason) => {
+                                        let _ = manager.update(cx, |this, cx| {
+                                            if this.navigation_seq != seq {
+                                                return;
+                                            }
+                                            this.is_loading = false;
+                                            cx.emit(NavigationEvent::Blocked {
+                                                from: from_path.clone().unwrap_or_else(|| {
+                                                    this.active.location.path.clone()
+                                                }),
+                                                to: location.path.clone(),
+                                                reason,
+                                            });
+                                            cx.notify();
+                                        });
                                         return;
                                     }
-                                    cx.emit(NavigationEvent::Blocked {
-                                        from: from_path
-                                            .clone()
-                                            .unwrap_or_else(|| this.active.location.path.clone()),
-                                        to: next.clone(),
-                                        reason: Some(SharedString::from("redirect loop")),
-                                    });
-                                });
-                                return;
+                                }
                             }
-                            let _ = manager.update(cx, |this, cx| {
-                                if this.navigation_seq == seq {
-                                    cx.emit(NavigationEvent::Redirected {
-                                        from: resolved.location.path.clone(),
-                                        to: next.clone(),
+                            _ => match resolve_location(table, location) {
+                                Ok(resolved) => {
+                                    stage = PipelineStage::Guards {
+                                        resolved,
+                                        guard_idx: 0,
+                                    };
+                                }
+                                Err(_) => {
+                                    let _ = manager.update(cx, |this, cx| {
+                                        if this.navigation_seq == seq {
+                                            this.is_loading = false;
+                                            cx.notify();
+                                        }
                                     });
+                                    return;
                                 }
-                            });
-                            match resolve_route(table, next.as_ref()) {
-                                Ok(next_resolved) => {
-                                    resolved = next_resolved;
-                                    guard_idx = 0;
+                            },
+                        },
+                        PipelineStage::Guards {
+                            resolved,
+                            mut guard_idx,
+                        } => {
+                            let mut redirected = None;
+                            while guard_idx < guards.len() {
+                                if !manager
+                                    .read_with(cx, |this, _| this.navigation_seq == seq)
+                                    .unwrap_or(false)
+                                {
+                                    return;
                                 }
-                                Err(_) => return,
+                                let ctx = GuardContext {
+                                    from: from_path.clone(),
+                                    to: resolved.location.path.clone(),
+                                    params: resolved.params.clone(),
+                                };
+                                let decision = match &guards[guard_idx] {
+                                    NavigationGuard::Sync(guard_fn) => {
+                                        let guard_fn = guard_fn.clone();
+                                        cx.update(|cx| guard_fn(&ctx, cx))
+                                    }
+                                    NavigationGuard::Async(guard_fn) => {
+                                        let task = guard_fn(ctx, cx.clone());
+                                        task.await
+                                    }
+                                };
+                                if !manager
+                                    .read_with(cx, |this, _| this.navigation_seq == seq)
+                                    .unwrap_or(false)
+                                {
+                                    return;
+                                }
+                                match decision {
+                                    GuardDecision::Allow => {
+                                        guard_idx += 1;
+                                    }
+                                    GuardDecision::Cancel(reason) => {
+                                        let _ = manager.update(cx, |this, cx| {
+                                            if this.navigation_seq != seq {
+                                                return;
+                                            }
+                                            this.is_loading = false;
+                                            cx.emit(NavigationEvent::Blocked {
+                                                from: from_path.clone().unwrap_or_else(|| {
+                                                    this.active.location.path.clone()
+                                                }),
+                                                to: resolved.location.path.clone(),
+                                                reason,
+                                            });
+                                            cx.notify();
+                                        });
+                                        return;
+                                    }
+                                    GuardDecision::Redirect(next) => {
+                                        redirects += 1;
+                                        if redirects > max_redirects {
+                                            let _ = manager.update(cx, |this, cx| {
+                                                if this.navigation_seq != seq {
+                                                    return;
+                                                }
+                                                this.is_loading = false;
+                                                cx.emit(NavigationEvent::Blocked {
+                                                    from: from_path.clone().unwrap_or_else(|| {
+                                                        this.active.location.path.clone()
+                                                    }),
+                                                    to: next.clone(),
+                                                    reason: Some(SharedString::from(
+                                                        "redirect loop",
+                                                    )),
+                                                });
+                                                cx.notify();
+                                            });
+                                            return;
+                                        }
+                                        let _ = manager.update(cx, |this, cx| {
+                                            if this.navigation_seq == seq {
+                                                cx.emit(NavigationEvent::Redirected {
+                                                    from: resolved.location.path.clone(),
+                                                    to: next.clone(),
+                                                });
+                                            }
+                                        });
+                                        match parse_location(next.as_ref()) {
+                                            Some(next_loc) => {
+                                                redirected = Some(next_loc);
+                                                break;
+                                            }
+                                            None => {
+                                                let _ = manager.update(cx, |this, cx| {
+                                                    if this.navigation_seq == seq {
+                                                        this.is_loading = false;
+                                                        cx.notify();
+                                                    }
+                                                });
+                                                return;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(next_loc) = redirected {
+                                stage = PipelineStage::Middleware { location: next_loc };
+                            } else {
+                                break resolved;
                             }
                         }
                     }
                 }
-            }
+            };
 
-            let loader_opt = preselected_loader.or(match resolved.target {
+            let loader_opt = match resolved.target {
                 ResolvedTarget::Matched(route) => match route.mount {
                     PageMount::Async(loader_fn) => Some(loader_fn),
                     PageMount::Sync(_) => None,
                 },
-                ResolvedTarget::NotFound(_) => None,
-            });
+                ResolvedTarget::NotFound(_) | ResolvedTarget::Pending => None,
+            };
 
             if let Some(loader_fn) = loader_opt {
                 let Ok(()) = manager.update(cx, |this, cx| {
@@ -1272,6 +1720,7 @@ impl PageManager {
                     if this.navigation_seq != seq {
                         return;
                     }
+                    this.is_loading = false;
                     match resolved.target {
                         ResolvedTarget::Matched(route) => {
                             if let PageMount::Sync(mount_fn) = route.mount {
@@ -1285,6 +1734,7 @@ impl PageManager {
                             let mounted = (not_found.mount)(&resolved.params, data, cx);
                             this.commit_navigation(resolved, mounted, mode, direction, true, cx);
                         }
+                        ResolvedTarget::Pending => {}
                     }
                 });
             }
@@ -1404,7 +1854,11 @@ impl PageManager {
         is_not_found: bool,
         cx: &mut Context<Self>,
     ) {
-        let from_path = self.active.location.path.clone();
+        let from_path = if matches!(self.active.target, ResolvedTarget::Pending) {
+            None
+        } else {
+            Some(self.active.location.path.clone())
+        };
         match mode {
             HistoryMode::Push => {
                 self.history.truncate(self.history_index + 1);
@@ -1428,7 +1882,7 @@ impl PageManager {
             });
         }
         cx.emit(NavigationEvent::DidNavigate {
-            from: Some(from_path),
+            from: from_path,
             to: self.active.location.path.clone(),
         });
     }
@@ -1534,10 +1988,23 @@ impl Render for PageManager {
     }
 }
 
-fn resolve_route(table: PageRoutes, raw_path: &str) -> Result<RouteMatch, NavigationError> {
-    let Some(location) = parse_location(raw_path) else {
-        return Err(NavigationError::UnknownRoute(raw_path.to_owned()));
-    };
+fn try_match_params(table: PageRoutes, location: &ParsedLocation) -> RouteParams {
+    if let Some(route) = table
+        .routes
+        .iter()
+        .filter(|route| matches_route(route.path, location.path.as_ref()))
+        .max_by(|left, right| route_specificity(left.path).cmp(route_specificity(right.path)))
+    {
+        RouteParams::new(route.path, location)
+    } else {
+        RouteParams::empty(location)
+    }
+}
+
+fn resolve_location(
+    table: PageRoutes,
+    location: ParsedLocation,
+) -> Result<RouteMatch, NavigationError> {
     if let Some(route) = table
         .routes
         .iter()
@@ -1568,7 +2035,33 @@ fn resolve_route(table: PageRoutes, raw_path: &str) -> Result<RouteMatch, Naviga
         });
     }
 
-    Err(NavigationError::UnknownRoute(raw_path.to_owned()))
+    Err(NavigationError::UnknownRoute(
+        location.to_raw_url().to_string(),
+    ))
+}
+
+fn resolve_rewrite(
+    table: PageRoutes,
+    visible_location: ParsedLocation,
+    rewrite_raw: &str,
+) -> Result<RouteMatch, NavigationError> {
+    let rewrite_loc = parse_location(rewrite_raw)
+        .ok_or_else(|| NavigationError::UnknownRoute(rewrite_raw.to_owned()))?;
+    let effective = ParsedLocation {
+        path: rewrite_loc.path,
+        query: rewrite_loc
+            .query
+            .or_else(|| visible_location.query.clone()),
+        fragment: rewrite_loc
+            .fragment
+            .or_else(|| visible_location.fragment.clone()),
+    };
+    let resolved = resolve_location(table, effective)?;
+    Ok(RouteMatch {
+        target: resolved.target,
+        location: visible_location,
+        params: resolved.params,
+    })
 }
 
 fn route_specificity(pattern: &'static str) -> impl Iterator<Item = bool> {

@@ -7,6 +7,7 @@ use std::{
 };
 
 const INDEX: &str = "__gpui_pages_index";
+const MIDDLEWARE_MOD: &str = "__gpui_pages_middleware";
 
 #[derive(Debug)]
 pub enum GenerateError {
@@ -14,6 +15,7 @@ pub enum GenerateError {
     CrateRoot(std::io::Error),
     NonUtf8Path(PathBuf),
     IndexCollision(PathBuf),
+    MiddlewareCollision(PathBuf),
     MissingModule(PathBuf),
     InvalidComponent { path: PathBuf, reason: String },
     VariantCollision {
@@ -34,6 +36,11 @@ impl fmt::Display for GenerateError {
             Self::IndexCollision(path) => write!(
                 f,
                 "{} conflicts with the reserved module name {INDEX}",
+                path.display()
+            ),
+            Self::MiddlewareCollision(path) => write!(
+                f,
+                "{} conflicts with the reserved module name {MIDDLEWARE_MOD}",
                 path.display()
             ),
             Self::VariantCollision {
@@ -84,9 +91,46 @@ fn generate_parts(
     mut track_source: impl FnMut(&Path),
 ) -> Result<GeneratedPages, GenerateError> {
     let absolute_root = std::path::absolute(crate_root).map_err(GenerateError::CrateRoot)?;
-    let root = RouteNode::discover(absolute_root).map_err(GenerateError::Discover)?;
+    let root = RouteNode::discover(&absolute_root).map_err(GenerateError::Discover)?;
+    if let Some(colliding) = root.children.get(MIDDLEWARE_MOD) {
+        return Err(GenerateError::MiddlewareCollision(
+            colliding.directory.clone(),
+        ));
+    }
+    let middleware_path = crate::route::discover_middleware(&absolute_root);
     let mut modules = BTreeMap::new();
     let mut declarations = String::new();
+    let mut middleware_reexport = String::new();
+    let middleware_expr = if let Some(mw_path) = &middleware_path {
+        track_source(mw_path);
+        let (mw_component, _mw_vis, mw_trait) =
+            component_type(mw_path, &["Middleware", "AsyncMiddleware"])?;
+        let mw_attr = if relative_directory.is_some() {
+            String::from("middleware.rs")
+        } else {
+            mw_path
+                .to_str()
+                .ok_or_else(|| GenerateError::NonUtf8Path(mw_path.clone()))?
+                .to_owned()
+        };
+        declarations.push_str(&format!(
+            "#[path = {mw_attr:?}]\npub mod {MIDDLEWARE_MOD};\n"
+        ));
+        middleware_reexport.push_str(&format!(
+            "#[allow(unused_imports)]\npub use self::pages::{MIDDLEWARE_MOD} as middleware;\n\n"
+        ));
+        if mw_trait == "AsyncMiddleware" {
+            format!(
+                "Some(::gpui_pages::MiddlewareHandler::Async {{ matcher: <r#pages::{MIDDLEWARE_MOD}::{mw_component} as ::gpui_pages::AsyncMiddleware>::matcher, handle: <r#pages::{MIDDLEWARE_MOD}::{mw_component} as ::gpui_pages::AsyncMiddleware>::handle }})"
+            )
+        } else {
+            format!(
+                "Some(::gpui_pages::MiddlewareHandler::Sync {{ matcher: <r#pages::{MIDDLEWARE_MOD}::{mw_component} as ::gpui_pages::Middleware>::matcher, handle: <r#pages::{MIDDLEWARE_MOD}::{mw_component} as ::gpui_pages::Middleware>::handle }})"
+            )
+        }
+    } else {
+        String::from("None")
+    };
     emit_node(
         &root,
         "pages",
@@ -101,7 +145,8 @@ fn generate_parts(
         track_source(source);
     }
 
-    let mut output = String::from(
+    let mut output = middleware_reexport;
+    output.push_str(
         "pub struct GeneratedRoute {\n    pub path: &'static str,\n    pub page: &'static str,\n    pub layouts: &'static [&'static str],\n}\n\npub const ROUTES: &[GeneratedRoute] = &[\n",
     );
 
@@ -188,7 +233,9 @@ fn generate_parts(
         }
         output.push_str("] },\n");
     }
-    output.push_str("];\n\npub const PAGE_ROUTES: ::gpui_pages::PageRoutes = ::gpui_pages::PageRoutes { routes: ROUTE_LIST, not_found: NOT_FOUND_ROUTES };\n");
+    output.push_str(&format!(
+        "];\n\npub const PAGE_ROUTES: ::gpui_pages::PageRoutes = ::gpui_pages::PageRoutes {{ routes: ROUTE_LIST, not_found: NOT_FOUND_ROUTES, middleware: {middleware_expr} }};\n"
+    ));
 
     let route_paths: Vec<&str> = routes.iter().map(|entry| entry.page.path.as_str()).collect();
     emit_app_route_enum(&route_paths, &mut output)?;
@@ -680,6 +727,7 @@ fn emit_node<'a>(
         let component = component_for(modules, &page.source)?;
         let name = component.trim_start_matches("r#");
         if name == INDEX
+            || name == MIDDLEWARE_MOD
             || name == "layout" && node.layout.is_some()
             || name == "not_found" && node.not_found.is_some()
             || name == "loading" && node.loading.is_some()

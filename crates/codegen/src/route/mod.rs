@@ -29,6 +29,11 @@ pub struct NotFoundEntry<'a> {
     pub layouts: Vec<&'a NodeLayout>,
 }
 
+pub fn discover_middleware(crate_root: impl AsRef<Path>) -> Option<PathBuf> {
+    let path = crate_root.as_ref().join(crate::MIDDLEWARE_FILE);
+    path.is_file().then_some(path)
+}
+
 #[derive(Debug, Default)]
 pub struct RouteNode {
     pub directory: PathBuf,

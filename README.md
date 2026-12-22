@@ -11,6 +11,7 @@ Directory-based routing for GPUI (`gpui`), inspired by Next.js App Router. Autom
 - **Dynamic segments, queries & fragments**: `_id` directories match `:id` parameters with percent-decoding, multi-value `query_all`, `parse::<T>`, and `#fragment` support.
 - **Lifecycle, events & titles**: `Page::on_params`, `Page::on_mount(&mut Window)`, dynamic `Page::title` / `set_title`, and `EventEmitter<NavigationEvent>`.
 - **Navigation guards**: sync & async global guards (`Allow`, `Redirect`, `Cancel`, redirect-loop protection) and `Page::before_leave` + `force_navigate`.
+- **Root middleware**: auto-discovered `src/middleware.rs` (`Middleware` / `AsyncMiddleware`) running before route matching and on initial mount, with `MiddlewareMatcher`, `Redirect`, `Rewrite`, and `Cancel`.
 - **Async pages & fallbacks**: `AsyncPage` with cancelable `Task` loaders, `loading.rs` (with `loading_delay`), `error.rs` (with `reload`), and hierarchical `not_found.rs`.
 - **Directional transitions**: per-page titles, `without_root_layout()`, and `Fade`/`Slide`/`Scale` transitions that invert on `back()`, self-unmount on completion, and respect `reduce_motion`.
 - **Custom window support**: works standalone or embedded inside custom window wrappers such as `gpui-kit`.
@@ -93,6 +94,7 @@ The build script watches `src/pages` (including subdirectories) and generates `s
 
 | File | Route / Role |
 | --- | --- |
+| `src/middleware.rs` | Auto-discovered root middleware (`impl Middleware` or `impl AsyncMiddleware`) |
 | `src/pages/mod.rs` | `/` |
 | `src/pages/dashboard/mod.rs` | `/dashboard` |
 | `src/pages/dashboard/_id/mod.rs` | `/dashboard/:id` |
@@ -168,7 +170,45 @@ Lifecycle hooks on `Page` (and `AsyncPage`):
 - `before_leave(&mut self, to: &str, cx: &mut Context<Self>) -> GuardDecision` — blocks or redirects away from dirty pages.
 - `title(&self, cx: &App) -> Option<SharedString>` — dynamic per-instance title.
 
-`PageManager` implements `EventEmitter<NavigationEvent>` (`WillNavigate`, `Loading`, `DidNavigate`, `Blocked`, `Redirected`, `NotFound`, `LoadError`).
+`PageManager` implements `EventEmitter<NavigationEvent>` (`WillNavigate`, `Loading`, `DidNavigate`, `Blocked`, `Redirected`, `Rewritten`, `NotFound`, `LoadError`).
+
+## Middleware
+
+Create `src/middleware.rs` at the root of `src/` to intercept navigations (including the initial route) **before** route matching. `gpui-pages-codegen` automatically discovers it, declares it in `src/pages_modules.rs`, re-exports it as `crate::middleware`, and wires it into `PAGE_ROUTES` — no changes to `src/main.rs` are required.
+
+Each `src/middleware.rs` must contain one top-level `impl Middleware` (sync) or `impl AsyncMiddleware` (async) for a local, non-generic `pub` or `pub(crate)` struct:
+
+```rust
+use gpui_pages::prelude::*;
+
+pub struct AppMiddleware;
+
+impl Middleware for AppMiddleware {
+    fn matcher() -> MiddlewareMatcher {
+        MiddlewareMatcher::only(&["/old-dashboard", "/about-alias", "/legacy/*"])
+    }
+
+    fn handle(ctx: &MiddlewareContext, _cx: &mut App) -> MiddlewareResponse {
+        match ctx.path() {
+            "/old-dashboard" => MiddlewareResponse::redirect("/dashboard"),
+            "/about-alias" => MiddlewareResponse::rewrite("/profile"),
+            path if path.starts_with("/legacy/") => {
+                MiddlewareResponse::cancel_with_reason("legacy route disabled")
+            }
+            _ => MiddlewareResponse::next(),
+        }
+    }
+}
+```
+
+- **`MiddlewareMatcher`**: `all()` (default), `only(&[...])`, and `.exclude(&[...])`. Patterns support exact paths (`"/admin"`), dynamic segments (`"/users/:id"`), single-segment wildcards (`"/orgs/*/settings"`), and trailing catch-all wildcards (`"/dashboard/*"` matches `/dashboard` and `/dashboard/...`).
+- **`MiddlewareContext`**: exposes `from`, `to` (`path()`), `raw_url`, `params` (`param`, `query`, `query_all`, `fragment`), `is_initial()`, and `matches(pattern)`.
+- **`MiddlewareResponse`**:
+  - `MiddlewareResponse::next()` — continue to route matching and `PagesConfig` guards.
+  - `MiddlewareResponse::redirect(target)` — redirect and re-run middleware (bounded by `max_redirects`).
+  - `MiddlewareResponse::rewrite(target)` — render `target` while keeping the visible URL (`current_path()`, `is_active()`, history) unchanged.
+  - `MiddlewareResponse::cancel()` / `cancel_with_reason(reason)` — block navigation and emit `NavigationEvent::Blocked`.
+- **`AsyncMiddleware`**: same contract, returning `Task<MiddlewareResponse>` and automatically canceled if superseded by a newer navigation.
 
 ## Guards & Async Loaders
 

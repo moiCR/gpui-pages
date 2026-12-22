@@ -1,8 +1,9 @@
 use crate::{AppRoute, PAGE_ROUTES, ROUTES, pages};
 use gpui_pages::{
-    ApplicationExt, AsyncPage, ErrorPage, GuardContext, GuardDecision, IntoRoutePath, Layout,
-    NavigationData, NavigationError, NavigationEvent, Page, PageAnimation, PageError,
-    PageManager, PageMount, PageOptions, PagesConfig, Route, RouteParams,
+    ApplicationExt, AsyncMiddleware, AsyncPage, ErrorPage, GuardContext, GuardDecision,
+    IntoRoutePath, Layout, Middleware, MiddlewareContext, MiddlewareHandler, MiddlewareMatcher,
+    MiddlewareResponse, NavigationData, NavigationError, NavigationEvent, Page, PageAnimation,
+    PageError, PageManager, PageMount, PageOptions, PageRoutes, PagesConfig, Route, RouteParams,
     gpui::{
         App, AppContext, Context, IntoElement, Render, SharedString, Task, Window, WindowOptions,
         div,
@@ -770,6 +771,366 @@ fn window_attach_resets_title_runs_on_mount_and_unmounts_transition() {
                 .await;
             WINDOW_MOUNT_CALLS.with(|c| assert!(c.get() >= 1));
 
+            cx.update(|cx| cx.quit());
+        })
+        .detach();
+    });
+}
+
+#[test]
+fn auto_discovered_middleware_redirects_rewrites_and_cancels() {
+    assert!(PAGE_ROUTES.middleware.is_some());
+    gpui_platform::headless().use_pages().run_with(|cx| {
+        let manager = PageManager::new(PAGE_ROUTES, "/", cx).expect("mount");
+        let entity = cx.new(|_| manager);
+        let events: Rc<RefCell<Vec<NavigationEvent>>> = Rc::default();
+        let events_sub = events.clone();
+        let _sub = entity.update(cx, |_, cx| {
+            cx.subscribe(&entity, move |_, _, event, _| {
+                events_sub.borrow_mut().push(event.clone());
+            })
+        });
+
+        entity.update(cx, |manager, cx| {
+            manager
+                .navigate("/old-dashboard", cx)
+                .expect("redirect from unmatched route");
+            assert_eq!(manager.current_path(), "/dashboard");
+
+            manager
+                .navigate("/about-alias", cx)
+                .expect("rewrite to /profile");
+            assert_eq!(manager.current_path(), "/about-alias");
+            assert!(manager.is_exact_active("/about-alias"));
+            assert!(!manager.is_exact_active("/profile"));
+            assert_eq!(
+                manager.current_title(cx).as_deref(),
+                Some("Profile")
+            );
+
+            assert!(matches!(
+                manager.navigate("/legacy/v1", cx),
+                Err(NavigationError::Blocked(Some(reason))) if reason == "legacy route disabled"
+            ));
+            assert_eq!(manager.current_path(), "/about-alias");
+
+            manager
+                .navigate("/dashboard/settings", cx)
+                .expect("unmatched route bypasses middleware");
+            assert_eq!(manager.current_path(), "/dashboard/settings");
+        });
+
+        let logged = events.borrow();
+        assert!(logged.iter().any(|event| matches!(
+            event,
+            NavigationEvent::Redirected { from, to }
+                if from.as_ref() == "/old-dashboard" && to.as_ref() == "/dashboard"
+        )));
+        assert!(logged.iter().any(|event| matches!(
+            event,
+            NavigationEvent::Rewritten { from, to }
+                if from.as_ref() == "/about-alias" && to.as_ref() == "/profile"
+        )));
+        assert!(logged.iter().any(|event| matches!(
+            event,
+            NavigationEvent::Blocked { to, reason, .. }
+                if to.as_ref() == "/legacy/v1" && reason.as_deref() == Some("legacy route disabled")
+        )));
+
+        cx.spawn(async move |cx| {
+            cx.update(|cx| cx.quit());
+        })
+        .detach();
+    });
+}
+
+#[test]
+fn initial_route_sync_middleware_redirect_rewrite_cancel_and_loop() {
+    struct InitialSyncMiddleware;
+
+    impl Middleware for InitialSyncMiddleware {
+        fn matcher() -> MiddlewareMatcher {
+            MiddlewareMatcher::only(&["/", "/alias", "/blocked", "/loop-a", "/loop-b"])
+        }
+
+        fn handle(ctx: &MiddlewareContext, _cx: &mut App) -> MiddlewareResponse {
+            assert!(ctx.is_initial());
+            match ctx.path() {
+                "/" => MiddlewareResponse::redirect("/dashboard"),
+                "/alias" => MiddlewareResponse::rewrite("/dashboard/42"),
+                "/blocked" => MiddlewareResponse::cancel_with_reason("nope"),
+                "/loop-a" => MiddlewareResponse::redirect("/loop-b"),
+                "/loop-b" => MiddlewareResponse::redirect("/loop-a"),
+                _ => MiddlewareResponse::next(),
+            }
+        }
+    }
+
+    const TEST_ROUTES: &[Route] = &[
+        Route::sync("/", mount_page::<pages::HomePage>, &[], PageOptions::default),
+        Route::sync(
+            "/dashboard",
+            mount_page::<pages::dashboard::DashboardPage>,
+            &[],
+            PageOptions::default,
+        ),
+        Route::sync(
+            "/dashboard/:id",
+            mount_page::<pages::dashboard::_id::DashboardItem>,
+            &[],
+            PageOptions::default,
+        ),
+    ];
+
+    let routes = PageRoutes {
+        routes: TEST_ROUTES,
+        not_found: &[],
+        middleware: Some(MiddlewareHandler::sync::<InitialSyncMiddleware>()),
+    };
+
+    gpui_platform::headless().use_pages().run_with(move |cx| {
+        let redirected = PageManager::new(routes, "/", cx).expect("initial redirect");
+        assert_eq!(redirected.current_path(), "/dashboard");
+
+        let rewritten =
+            PageManager::new(routes, "/alias?foo=bar", cx).expect("initial rewrite");
+        assert_eq!(rewritten.current_path(), "/alias");
+        assert_eq!(rewritten.param("id"), Some("42"));
+        assert_eq!(rewritten.query("foo").as_deref(), Some("bar"));
+
+        assert!(matches!(
+            PageManager::new(routes, "/blocked", cx),
+            Err(NavigationError::Blocked(Some(reason))) if reason == "nope"
+        ));
+
+        assert!(matches!(
+            PageManager::new(routes, "/loop-a", cx),
+            Err(NavigationError::RedirectLoop(_))
+        ));
+
+        cx.spawn(async move |cx| {
+            cx.update(|cx| cx.quit());
+        })
+        .detach();
+    });
+}
+
+#[test]
+fn async_middleware_initial_load_navigation_cancellation_and_async_page() {
+    struct TestAsyncMiddleware;
+
+    impl AsyncMiddleware for TestAsyncMiddleware {
+        fn matcher() -> MiddlewareMatcher {
+            MiddlewareMatcher::only(&["/start", "/slow", "/fast", "/to-async", "/deny"])
+        }
+
+        fn handle(ctx: MiddlewareContext, cx: &mut App) -> Task<MiddlewareResponse> {
+            cx.spawn(async move |cx| {
+                let delay = match ctx.path() {
+                    "/slow" => 60,
+                    "/fast" => 5,
+                    _ => 10,
+                };
+                cx.background_executor()
+                    .timer(Duration::from_millis(delay))
+                    .await;
+                match ctx.path() {
+                    "/start" => MiddlewareResponse::redirect("/dashboard"),
+                    "/to-async" => MiddlewareResponse::rewrite("/async/77"),
+                    "/deny" => MiddlewareResponse::cancel_with_reason("async denied"),
+                    _ => MiddlewareResponse::next(),
+                }
+            })
+        }
+    }
+
+    const TEST_ROUTES: &[Route] = &[
+        Route::sync(
+            "/dashboard",
+            mount_page::<pages::dashboard::DashboardPage>,
+            &[],
+            PageOptions::default,
+        ),
+        Route::sync(
+            "/slow",
+            mount_page::<pages::dashboard::settings::SettingsPage>,
+            &[],
+            PageOptions::default,
+        ),
+        Route::sync(
+            "/fast",
+            mount_page::<pages::profile::ProfilePage>,
+            &[],
+            PageOptions::default,
+        ),
+        Route {
+            path: "/async/:id",
+            mount: PageMount::Async(load_async_page::<TestAsyncPage>),
+            layouts: &[],
+            options: <TestAsyncPage as AsyncPage>::options,
+            loading: Some(mount_simple_page::<TestLoadingPage>),
+            error: Some(mount_error_page::<TestErrorPage>),
+        },
+    ];
+
+    let routes = PageRoutes {
+        routes: TEST_ROUTES,
+        not_found: &[],
+        middleware: Some(MiddlewareHandler::async_handler::<TestAsyncMiddleware>()),
+    };
+
+    ASYNC_LOAD_COUNT.with(|c| c.set(0));
+    LOADING_MOUNTS.with(|c| c.set(0));
+
+    gpui_platform::headless().use_pages().run_with(move |cx| {
+        let manager = PageManager::new(routes, "/start", cx).expect("initial async mw");
+        assert!(manager.is_loading());
+        let entity = cx.new(|_| manager);
+        let events: Rc<RefCell<Vec<NavigationEvent>>> = Rc::default();
+        let events_sub = events.clone();
+        let sub = entity.update(cx, |_, cx| {
+            cx.subscribe(&entity, move |_, _, event, _| {
+                events_sub.borrow_mut().push(event.clone());
+            })
+        });
+        entity.update(cx, |manager, cx| manager.start_initial_load(cx));
+
+        cx.spawn(async move |cx| {
+            let _keep_sub = sub;
+            cx.background_executor()
+                .timer(Duration::from_millis(40))
+                .await;
+            entity.read_with(cx, |manager, _| {
+                assert!(!manager.is_loading());
+                assert_eq!(manager.current_path(), "/dashboard");
+            });
+            assert!(events.borrow().iter().any(|event| matches!(
+                event,
+                NavigationEvent::DidNavigate { from: None, to }
+                    if to.as_ref() == "/dashboard"
+            )));
+
+            // Supersede slow async middleware with fast navigation
+            entity.update(cx, |manager, cx| {
+                manager.navigate("/slow", cx).expect("start slow");
+                manager.navigate("/fast", cx).expect("supersede with fast");
+            });
+            cx.background_executor()
+                .timer(Duration::from_millis(90))
+                .await;
+            entity.read_with(cx, |manager, _| {
+                assert_eq!(manager.current_path(), "/fast");
+            });
+
+            // Async middleware rewrite into an AsyncPage
+            entity.update(cx, |manager, cx| {
+                manager.navigate("/to-async", cx).expect("navigate to async");
+            });
+            cx.background_executor()
+                .timer(Duration::from_millis(80))
+                .await;
+            entity.read_with(cx, |manager, cx| {
+                assert!(!manager.is_loading());
+                assert_eq!(manager.current_path(), "/to-async");
+                assert_eq!(manager.param("id"), Some("77"));
+                assert_eq!(
+                    manager.current_title(cx).as_deref(),
+                    Some("loaded:77:1")
+                );
+            });
+
+            // Async middleware cancel clears loading state and emits Blocked
+            entity.update(cx, |manager, cx| {
+                manager.navigate("/deny", cx).expect("start deny");
+            });
+            cx.background_executor()
+                .timer(Duration::from_millis(40))
+                .await;
+            entity.read_with(cx, |manager, _| {
+                assert!(!manager.is_loading());
+                assert_eq!(manager.current_path(), "/to-async");
+            });
+            assert!(events.borrow().iter().any(|event| matches!(
+                event,
+                NavigationEvent::Blocked { to, reason, .. }
+                    if to.as_ref() == "/deny" && reason.as_deref() == Some("async denied")
+            )));
+
+            cx.update(|cx| cx.quit());
+        })
+        .detach();
+    });
+}
+
+#[test]
+fn middleware_runs_before_guards_and_shares_redirect_limit() {
+    thread_local! {
+        static TRACE: RefCell<Vec<&'static str>> = const { RefCell::new(Vec::new()) };
+    }
+
+    struct OrderMiddleware;
+
+    impl Middleware for OrderMiddleware {
+        fn handle(ctx: &MiddlewareContext, _cx: &mut App) -> MiddlewareResponse {
+            if ctx.is_initial() {
+                return MiddlewareResponse::next();
+            }
+            TRACE.with_borrow_mut(|log| log.push("middleware"));
+            match ctx.path() {
+                "/mw-loop" => MiddlewareResponse::redirect("/guard-loop"),
+                _ => MiddlewareResponse::next(),
+            }
+        }
+    }
+
+    const TEST_ROUTES: &[Route] = &[
+        Route::sync("/", mount_page::<pages::HomePage>, &[], PageOptions::default),
+        Route::sync(
+            "/target",
+            mount_page::<pages::dashboard::DashboardPage>,
+            &[],
+            PageOptions::default,
+        ),
+        Route::sync(
+            "/guard-loop",
+            mount_page::<pages::dashboard::settings::SettingsPage>,
+            &[],
+            PageOptions::default,
+        ),
+    ];
+
+    let routes = PageRoutes {
+        routes: TEST_ROUTES,
+        not_found: &[],
+        middleware: Some(MiddlewareHandler::sync::<OrderMiddleware>()),
+    };
+
+    TRACE.with_borrow_mut(Vec::clear);
+
+    gpui_platform::headless().use_pages().run_with(move |cx| {
+        let config = PagesConfig::new()
+            .max_redirects(4)
+            .guard(|ctx: &GuardContext, _| {
+                TRACE.with_borrow_mut(|log| log.push("guard"));
+                if ctx.to.as_ref() == "/guard-loop" {
+                    GuardDecision::redirect("/mw-loop")
+                } else {
+                    GuardDecision::Allow
+                }
+            });
+        let manager = PageManager::with_config(routes, "/", config, cx).expect("mount");
+        cx.new(|_| manager).update(cx, |manager, cx| {
+            manager.navigate("/target", cx).expect("navigate");
+            TRACE.with_borrow(|log| assert_eq!(log.as_slice(), ["middleware", "guard"]));
+
+            assert!(matches!(
+                manager.navigate("/mw-loop", cx),
+                Err(NavigationError::RedirectLoop(_))
+            ));
+            assert_eq!(manager.current_path(), "/target");
+        });
+
+        cx.spawn(async move |cx| {
             cx.update(|cx| cx.quit());
         })
         .detach();
